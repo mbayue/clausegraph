@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 import { beforeAll, describe, expect, it } from "vitest";
 import { DEMO_BUNDLES } from "../src/core/demoBundles.ts";
 import { embedText } from "../src/core/embedder.ts";
@@ -14,6 +15,104 @@ import { buildFlowGraph } from "../src/web/graphLayout.ts";
 beforeAll(() => {
   initRelateNode();
 });
+
+function collectFilesWithExt(baseDir: string, ext: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && entry.name.endsWith(ext)) {
+        out.push(path.relative(baseDir, full).replace(/\\/g, "/"));
+      }
+    }
+  };
+  walk(baseDir);
+  return out;
+}
+
+function collectModuleSpecifiers(fileName: string, src: string): string[] {
+  const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const specifiers: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteralLike(node.moduleSpecifier)
+    ) {
+      specifiers.push(node.moduleSpecifier.text);
+    } else if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === "require")) &&
+      node.arguments.length > 0 &&
+      ts.isStringLiteralLike(node.arguments[0])
+    ) {
+      specifiers.push(node.arguments[0].text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return specifiers;
+}
+
+function expandClassNameVariants(expr: ts.Expression): string[] {
+  if (ts.isParenthesizedExpression(expr)) {
+    return expandClassNameVariants(expr.expression);
+  }
+  if (ts.isStringLiteralLike(expr)) {
+    return [expr.text];
+  }
+  if (ts.isConditionalExpression(expr)) {
+    return [
+      ...expandClassNameVariants(expr.whenTrue),
+      ...expandClassNameVariants(expr.whenFalse),
+    ];
+  }
+  if (ts.isBinaryExpression(expr)) {
+    if (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return ["", ...expandClassNameVariants(expr.right)];
+    }
+    if (expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = expandClassNameVariants(expr.left);
+      const right = expandClassNameVariants(expr.right);
+      return left.flatMap((l) => right.map((r) => `${l} ${r}`)).slice(0, 32);
+    }
+  }
+  if (ts.isTemplateExpression(expr)) {
+    let acc = [expr.head.text];
+    for (const span of expr.templateSpans) {
+      const inner = expandClassNameVariants(span.expression);
+      const tail = span.literal.text;
+      acc = acc.flatMap((prefix) => inner.map((mid) => `${prefix} ${mid} ${tail}`)).slice(0, 32);
+    }
+    return acc;
+  }
+  return [""];
+}
+
+function collectClassNameAttributes(fileName: string, src: string): string[][] {
+  const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const attrs: string[][] = [];
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isJsxAttribute(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === "className" &&
+      node.initializer
+    ) {
+      if (ts.isStringLiteral(node.initializer)) {
+        attrs.push([node.initializer.text]);
+      } else if (ts.isJsxExpression(node.initializer) && node.initializer.expression) {
+        attrs.push(expandClassNameVariants(node.initializer.expression));
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return attrs;
+}
 
 describe("Regression Guards", () => {
   it("assigns finite positive width and height to all 4 React Flow node types for MiniMap rendering", () => {
@@ -107,28 +206,44 @@ describe("Regression Guards", () => {
 
   it("enforces src/core/ import boundary (no React/DOM imports, Node builtins isolated to relateNode.ts)", () => {
     const coreDir = path.resolve("src/core");
-    const collectTs = (dir: string): string[] => {
-      const out: string[] = [];
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          out.push(...collectTs(full));
-        } else if (entry.isFile() && entry.name.endsWith(".ts")) {
-          out.push(path.relative(coreDir, full).replace(/\\/g, "/"));
+    for (const relPath of collectFilesWithExt(coreDir, ".ts")) {
+      const src = fs.readFileSync(path.join(coreDir, relPath), "utf8");
+      const specifiers = collectModuleSpecifiers(relPath, src);
+      for (const spec of specifiers) {
+        expect(spec, `${relPath} must not import React or React Flow`).not.toMatch(
+          /^(?:react|react-dom|@xyflow\/react)(?:\/|$)/
+        );
+        if (relPath !== "relateNode.ts") {
+          expect(spec, `${relPath} must not import node:* builtins`).not.toMatch(/^node:/);
         }
       }
-      return out;
-    };
+    }
+  });
 
-    for (const relPath of collectTs(coreDir)) {
-      const src = fs.readFileSync(path.join(coreDir, relPath), "utf8");
-      expect(src, `${relPath} must not import React or React Flow`).not.toMatch(
-        /from\s+["'](?:react|react-dom|@xyflow\/react)["']/
-      );
-      if (relPath !== "relateNode.ts") {
-        expect(src, `${relPath} must not import node:* builtins`).not.toMatch(
-          /from\s+["']node:/
-        );
+  it("bans low-contrast text-[#64748B] and text-[#DC2626] in src/web/**/*.tsx", () => {
+    const webDir = path.resolve("src/web");
+    for (const relPath of collectFilesWithExt(webDir, ".tsx")) {
+      const src = fs.readFileSync(path.join(webDir, relPath), "utf8");
+      expect(
+        src,
+        `${relPath} must use #475569 or #B91C1C instead of low-contrast text-[#64748B] / text-[#DC2626]`
+      ).not.toMatch(/\btext-\[#(?:64748B|DC2626)\]/i);
+    }
+  });
+
+  it("bans overflow-y-auto + items-center on the same element in src/web/**/*.tsx", () => {
+    const webDir = path.resolve("src/web");
+    for (const relPath of collectFilesWithExt(webDir, ".tsx")) {
+      const src = fs.readFileSync(path.join(webDir, relPath), "utf8");
+      for (const variants of collectClassNameAttributes(relPath, src)) {
+        for (const variant of variants) {
+          const hasOverflowY = /\boverflow-y-auto\b/.test(variant);
+          const hasItemsCenter = /\bitems-center\b/.test(variant);
+          expect(
+            hasOverflowY && hasItemsCenter,
+            `${relPath} must not combine overflow-y-auto and items-center (use my-auto on the child instead): "${variant}"`
+          ).toBe(false);
+        }
       }
     }
   });
