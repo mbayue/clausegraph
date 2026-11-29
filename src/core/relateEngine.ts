@@ -44,6 +44,7 @@ export interface RenderedRelateOutput {
 
 export class RelateEngine {
   private readonly db: RelateDb;
+  private disposed = false;
 
   constructor() {
     if (!initialized) {
@@ -52,6 +53,12 @@ export class RelateEngine {
       );
     }
     this.db = new RelateDb();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.db.free();
   }
 
   execute(query: string, params?: Record<string, unknown> | null): CypherResultEnvelope {

@@ -107,8 +107,15 @@ export function runWhatIfSimulationWithEngine(
   mutations: RedlineMutation[],
   existingBaselineTraps?: Trap[]
 ): { simulation: SimulationResult; engine: ReturnType<typeof seedRelateEngine> } {
-  const baselineTraps =
-    existingBaselineTraps ?? detectTraps(seedRelateEngine(bundle), bundle);
+  let baselineTraps = existingBaselineTraps;
+  if (!baselineTraps) {
+    const tmpBase = seedRelateEngine(bundle);
+    try {
+      baselineTraps = detectTraps(tmpBase, bundle);
+    } finally {
+      tmpBase.dispose();
+    }
+  }
 
   const start = performance.now();
   const mutatedBundle = applyRedlineMutations(bundle, mutations);
@@ -143,7 +150,13 @@ export function runWhatIfSimulation(
   mutations: RedlineMutation[],
   existingBaselineTraps?: Trap[]
 ): SimulationResult {
-  return runWhatIfSimulationWithEngine(bundle, mutations, existingBaselineTraps).simulation;
+  const { simulation, engine } = runWhatIfSimulationWithEngine(
+    bundle,
+    mutations,
+    existingBaselineTraps
+  );
+  engine.dispose();
+  return simulation;
 }
 
 export function generateRedlineMemo(bundle: ContractBundle, sim: SimulationResult): string {

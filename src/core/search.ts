@@ -36,8 +36,16 @@ export function runHybridContextSearch(
   options?: { limit?: number; minScore?: number }
 ): HybridSearchResult {
   const trimmed = query.trim();
-  const limit = options?.limit ?? 5;
-  const minScore = options?.minScore ?? 0.25;
+  const rawLimit = options?.limit;
+  const limit = Math.max(
+    1,
+    Math.min(100, Math.floor(typeof rawLimit === "number" && Number.isFinite(rawLimit) ? rawLimit : 5))
+  );
+  const rawMinScore = options?.minScore;
+  const minScore = Math.max(
+    0,
+    Math.min(1, typeof rawMinScore === "number" && Number.isFinite(rawMinScore) ? rawMinScore : 0.25)
+  );
 
   if (!trimmed) {
     return {
@@ -70,15 +78,15 @@ RETURN node.id AS clauseId, node.doc_id AS docId, node.title AS title, score`;
 
   for (const row of vectorRows) {
     highlightedNodes.add(row.clauseId);
-    const safeId = row.clauseId.replace(/'/g, "\\'");
 
     const outRows = engine.queryRows<{
       targetId: string;
       targetName: string | null;
       relType: string;
     }>(
-      `MATCH (c:Clause {id: '${safeId}'})-[r:AMENDS|CITES|CITES_MISSING|USES_TERM|DEFINES]->(n)
-       RETURN n.id AS targetId, COALESCE(n.title, n.name, n.section_id) AS targetName, type(r) AS relType`
+      `MATCH (c:Clause {id: $id})-[r:AMENDS|CITES|CITES_MISSING|USES_TERM|DEFINES]->(n)
+       RETURN n.id AS targetId, COALESCE(n.title, n.name, n.section_id) AS targetName, type(r) AS relType`,
+      { id: row.clauseId }
     );
 
     const inRows = engine.queryRows<{
@@ -86,8 +94,9 @@ RETURN node.id AS clauseId, node.doc_id AS docId, node.title AS title, score`;
       sourceName: string | null;
       relType: string;
     }>(
-      `MATCH (n)-[r:AMENDS|CITES]->(c:Clause {id: '${safeId}'})
-       RETURN n.id AS sourceId, COALESCE(n.title, n.name) AS sourceName, type(r) AS relType`
+      `MATCH (n)-[r:AMENDS|CITES]->(c:Clause {id: $id})
+       RETURN n.id AS sourceId, COALESCE(n.title, n.name) AS sourceName, type(r) AS relType`,
+      { id: row.clauseId }
     );
 
     const neighbors: HybridSearchHit["neighbors"] = [];

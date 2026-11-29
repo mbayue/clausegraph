@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DEMO_BUNDLES } from "../core/demoBundles.ts";
+import { extractWordText } from "../core/docxExtract.ts";
 import { parseContractBundle, type RawDocumentInput } from "../core/parser.ts";
 import { extractPdfText } from "../core/pdfExtract.ts";
 import { initRelateNode } from "../core/relateNode.ts";
@@ -23,7 +24,7 @@ function printHelp(): void {
 ${COLORS.bold}ClauseGraph CLI${COLORS.reset} — Local-first Contract Contradiction Detective (Relate by Neo4j)
 
 Usage:
-  npm run cli -- analyze <dir-or-files...>     Parse .md/.txt/.pdf contracts & run 5-trap suite
+  npm run cli -- analyze <dir-or-files...>     Parse .md/.txt/.pdf/.docx contracts & run 5-trap suite
   npm run cli -- analyze --demo <acme|founder> Run 5-trap suite on a built-in demo bundle
   npm run cli -- export <dir-or-files...> --out <dir>
                                                Export bundle.json + seed.cypher (for browser & relate serve)
@@ -43,7 +44,7 @@ async function loadInputsFromPaths(targets: string[]): Promise<RawDocumentInput[
     if (stat.isDirectory()) {
       const entries = fs.readdirSync(abs).sort();
       for (const e of entries) {
-        if (/\.(md|txt|pdf)$/i.test(e)) {
+        if (/\.(md|txt|pdf|docx|doc)$/i.test(e)) {
           files.push(path.join(abs, e));
         }
       }
@@ -59,6 +60,9 @@ async function loadInputsFromPaths(targets: string[]): Promise<RawDocumentInput[
     if (/\.pdf$/i.test(filename)) {
       const bytes = new Uint8Array(fs.readFileSync(file));
       content = await extractPdfText(bytes);
+    } else if (/\.docx?$/i.test(filename)) {
+      const bytes = new Uint8Array(fs.readFileSync(file));
+      content = await extractWordText(bytes, filename);
     } else {
       content = fs.readFileSync(file, "utf8");
     }
