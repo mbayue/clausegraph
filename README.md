@@ -1,21 +1,53 @@
-# ClauseGraph
+<p align="center">
+  <img src="public/favicon.svg" alt="ClauseGraph icon" width="56" height="56" />
+</p>
 
-**Local-First Multi-Document Contract & Fine-Print Contradiction Detective — powered by Relate by Neo4j (`@relate/relate-wasm`).**
+<h1 align="center">ClauseGraph</h1>
 
-- **Live Workbench:** [clausegraph.bayue.my.id](https://clausegraph.bayue.my.id) *(100% client-side WASM — zero document uploads)*
-- **Source:** [github.com/mbayue/clausegraph](https://github.com/mbayue/clausegraph)
+<p align="center">
+  <strong>Local-first multi-document contract & fine-print contradiction workbench powered by <a href="https://github.com/relatedb/relate">Relate by Neo4j</a> (<code>@relate/relate-wasm</code>).</strong>
+</p>
 
-ClauseGraph parses multi-document legal bundles (MSA + SOW + DPA + Addenda, or Offer Letter + PIIA + Equity Grant) into a deterministic structural knowledge graph, runs **Relate Cypher + Vector Search** to expose cross-document traps, and provides interactive **What-If Redline Simulation** in ephemeral in-memory `RelateDb` clones—100% locally in your browser or terminal.
+<p align="center">
+  <a href="https://clausegraph.bayue.my.id">Live Workbench</a> •
+  <a href="#features">Features</a> •
+  <a href="#the-5-trap-relate-suite">5-Trap Suite</a> •
+  <a href="#architecture">Architecture</a> •
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#cli--relate-serve-mcp">CLI &amp; MCP</a> •
+  <a href="#development">Development</a>
+</p>
+
+ClauseGraph parses multi-document contract sets (MSA, SOW, DPA, Order Addenda, or Offer Letter, PIIA, and Equity Grant) into a deterministic structural knowledge graph, runs **Relate Cypher + HNSW vector search** to catch hidden cross-document traps, and simulates **What-If redlines** in ephemeral in-memory `RelateDb` clones—100% locally in your browser or terminal.
 
 ![ClauseGraph Workbench inspecting an Acme Cloud Enterprise contract bundle](docs/workbench.png)
 
 ---
 
-## Why ClauseGraph?
+## Features
 
-1. **Deterministic Structural Graph + Cypher + Vector Proof:** Instead of asking an LLM to guess `CONFLICTS_WITH` edges, ClauseGraph parses documents into `Document` (with `precedence`), `Clause` (`cap_amount`, `notice_days`, `governing_law`, `embedding`), `DefinedTerm`, `Deadline`, and `MissingSection` nodes linked by `CONTAINS`, `DEFINES`, `USES_TERM`, `CITES`, `CITES_MISSING`, and `AMENDS`. Every Trap is backed by an inspectable, editable Relate Cypher or `db.index.vector.queryNodes` query.
-2. **Zero-Install Browser WASM Workbench + Local CLI / MCP:** Runs `@relate/relate-wasm` natively in both Node.js and the browser. Download sample `.docx`/`.zip` packs from the Samples menu or drag-and-drop private `.md`, `.txt`, `.pdf`, `.docx`, or `.zip` contracts with zero server setup; bundles persist in IndexedDB across reloads—or export `.cypher` seeds for `relate serve` MCP workflows.
-3. **Interactive "What-If Redline" Simulation:** Strike an addendum clause, revert an amended `DefinedTerm`, or adjust a liability cap / notice period. ClauseGraph spins up an ephemeral in-memory `new RelateDb()` clone, re-runs all 5 trap detectors, and computes the exact delta plus a copyable Markdown Surgical Redline Memo.
+- **100% Client-Side Relate WASM:** Runs `@relate/relate-wasm` natively in both the browser and Node.js with zero backend uploads.
+- **Multi-Format Ingestion & Persistence:** Drop `.md`, `.txt`, `.pdf`, `.docx`, `.zip` archives, or exported `.json` bundles directly into the workbench; uploaded deals persist across reloads in IndexedDB.
+- **5-Trap Cypher & Vector Suite:** Every Trap is backed by an inspectable, runnable Cypher or `db.index.vector.queryNodes` proof rather than black-box LLM guessing.
+- **Ephemeral What-If Simulation:** Strike a clause, revert an amended `DefinedTerm`, or override a liability cap, notice period, or governing law. ClauseGraph spins up an isolated `new RelateDb()` clone, re-runs all 5 detectors, reports resolved vs. newly introduced breakage, and exports a copyable Markdown Surgical Redline Memo.
+- **Hybrid Search, Tier Controls & Cypher Console:** Search clauses with Relate `clause_vec` similarity + structural links, inspect conflicting multi-tier clauses side by side, tune live document precedence tiers, and query the graph directly in the Cypher console.
+- **Dual Local Embedding Profiles (`64d` / `384d`):** Instant zero-download `64d` deterministic semantic embeddings, or opt-in in-browser `384d` MiniLM ONNX embeddings persisted in IndexedDB.
+- **Portable CLI & `relate serve` MCP Export:** Analyze contracts offline from the terminal, run ad-hoc Cypher queries, or export `bundle.json` + `seed.cypher` for `relate serve` MCP workflows.
+
+> [!TIP]
+> Want to try it immediately without preparing files? Open [**clausegraph.bayue.my.id**](https://clausegraph.bayue.my.id) and download one of the built-in Word (`.docx` / `.zip`) sample packs directly from the start screen or **Samples** modal.
+
+---
+
+## The 5-Trap Relate Suite
+
+| Trap Category | Severity | How Relate Detects It |
+| :--- | :---: | :--- |
+| **Shadow Definition Override** | `CRITICAL` | Multi-hop Cypher: `(dAmend:Document)-[:CONTAINS]->(a:Clause)-[:AMENDS]->(t:DefinedTerm)<-[:USES_TERM]-(c:Clause)<-[:CONTAINS]-(dBase:Document)` (`dAmend.precedence >= dBase.precedence`), with `OPTIONAL MATCH (c)-[:CITES]->(downstream:Clause)` |
+| **Precedence Clash** | `CRITICAL` / `HIGH` | Cross-tier Cypher matching differing `cap_amount`, `notice_days`, or `governing_law` on the same topic where `d1.precedence < d2.precedence` and `NOT (c2)-[:AMENDS]->(c1)` |
+| **Dangling Citation** | `HIGH` | Structural Cypher matching `(:Clause)-[:CITES_MISSING]->(:MissingSection)`, catching missing sections statically and during live What-If strikes |
+| **Silent Semantic Contradiction** | `MEDIUM` | Hybrid HNSW vector query `CALL db.index.vector.queryNodes('clause_vec', 4, [...])` across documents, filtered by missing `AMENDS`/`CITES` edges and differing `cap_amount`/`notice_days`/`governing_law` or opposing obligation polarity |
+| **Undefined Term Risk** | `MEDIUM` | Structural Cypher matching `(:Clause)-[:USES_TERM]->(t:DefinedTerm) WHERE NOT (:Clause)-[:DEFINES]->(t)` |
 
 ---
 
@@ -24,7 +56,7 @@ ClauseGraph parses multi-document legal bundles (MSA + SOW + DPA + Addenda, or O
 ```mermaid
 flowchart LR
   Input["Contracts (.md / .txt / .pdf / .docx / .zip)"] --> Parser["Deterministic Parser (src/core/parser.ts)"]
-  Parser --> Embedder["64d Semantic or 384d MiniLM ONNX"]
+  Parser --> Embedder["64d Deterministic or 384d MiniLM ONNX"]
   Embedder --> Relate["In-Memory RelateDb WASM (@relate/relate-wasm)"]
   Relate --> Traps["5-Trap Cypher & Vector Suite"]
   Relate --> Search["Hybrid Context Search"]
@@ -33,34 +65,26 @@ flowchart LR
 ```
 
 > [!NOTE]
-> Trap detection and severity are always deterministic Relate Cypher + vector queries. Optional AI features never invent, hide, or alter a Trap.
+> Trap detection, severity, and What-If deltas are always computed by deterministic Relate Cypher + vector queries. Optional AI features only assist with local embeddings or draft human-readable redline briefs for an already-proven Trap.
+
+| Path | Role |
+| :--- | :--- |
+| [`src/core/`](./src/core/) | Isomorphic parser, `.pdf`/`.docx`/`.zip` extractors, `64d`/`384d` embedders, Relate WASM engine & seeder, 5-trap suite, What-If simulator, hybrid search, optional advisory client, and demo bundles. Node-only WASM boot is isolated in [`relateNode.ts`](./src/core/relateNode.ts). |
+| [`src/cli/`](./src/cli/) | Node.js CLI wrapper (`analyze`, `query`, `export`) over `src/core/`. |
+| [`src/web/`](./src/web/) | React 19 + Vite + React Flow workbench with live Cypher console, IndexedDB storage, and responsive desktop/mobile panes. |
+| [`docs/adr/`](./docs/adr/) | Architectural Decision Records covering [ephemeral clones](./docs/adr/0001-relate-wasm-ephemeral-clones-for-what-if.md), [deterministic graph extraction](./docs/adr/0002-deterministic-structural-graph-over-llm-extraction.md), and [optional grounded AI](./docs/adr/0003-optional-grounded-ai-layer.md). |
 
 ---
 
-## The 5-Trap Relate Suite
+## Quick Start
 
-| Trap Category | Severity | How Relate Catches It |
-| :--- | :---: | :--- |
-| **Shadow Definition Override** | `CRITICAL` | Multi-hop Cypher: `(a:Clause)-[:AMENDS]->(t:DefinedTerm)<-[:USES_TERM]-(c:Clause)-[:CITES]->(target:Clause)` |
-| **Precedence Clash** | `CRITICAL` / `HIGH` | Cross-tier Cypher comparing `cap_amount`, `notice_days`, and `governing_law` where `d1.precedence < d2.precedence` without an `AMENDS` edge |
-| **Dangling Citation** | `HIGH` | Structural Cypher matching `(:Clause)-[:CITES_MISSING]->(:MissingSection)` (including citations broken live during What-If Simulation) |
-| **Silent Semantic Contradiction** | `MEDIUM` | Hybrid Relate Vector Search (`CALL db.index.vector.queryNodes('clause_vec', 4, $vec)`) + Cypher edge exclusion + obligation polarity check |
-| **Undefined Term Risk** | `MEDIUM` | Cypher matching `(:Clause)-[:USES_TERM]->(t:DefinedTerm) WHERE NOT (:Clause)-[:DEFINES]->(t)` |
+### Online
 
----
+Open [**https://clausegraph.bayue.my.id**](https://clausegraph.bayue.my.id) in any modern browser. All contract parsing, Relate graph seeding, Cypher queries, and What-If simulations execute locally in WebAssembly.
 
-## Optional AI (off by default)
+### Local Workbench
 
-- **384d neural embeddings:** Toggle `64d` / `384d` in the workbench to use local MiniLM (`Xenova/all-MiniLM-L6-v2`, in-browser ONNX, ~23 MB cached). Your choice persists in `localStorage` and computed vectors cache in IndexedDB by SHA-256 key.
-- **Grounded Trap Advisory:** Plain-English brief and suggested redline from Local Ollama, an OpenAI-compatible provider, or Anthropic Claude (BYOK; key stays in `sessionStorage`; only the Trap's involved clauses are sent).
-
-See [ADR-0003](./docs/adr/0003-optional-grounded-ai-layer.md).
-
----
-
-## Local Setup
-
-**Prerequisites:** Node.js 20+ (verified on Node 24 + Windows; no Python or native database server required).
+**Prerequisites:** Node.js 20+ (verified on Node 24; no Python or external database required).
 
 ```bash
 git clone https://github.com/mbayue/clausegraph.git
@@ -73,43 +97,46 @@ Open the local URL printed by Vite (default `http://localhost:5173`).
 
 ---
 
-## CLI & `relate serve` MCP Usage
+## CLI & `relate serve` MCP
 
-Analyze a built-in demo bundle or your own local folder of `.md`, `.txt`, `.pdf`, or `.docx` contracts offline:
+Analyze the built-in bundles or your own local contract folder offline:
 
 ```bash
 # Analyze the built-in 4-document Acme Cloud Enterprise Deal
 npm run cli -- analyze --demo acme
 
-# Analyze your own local contract folder
+# Analyze a local folder of .md, .txt, .pdf, or .docx contracts
 npm run cli -- analyze ./path/to/contracts
 
-# Run arbitrary live Cypher against a bundle
+# Run arbitrary live Cypher against a Contract Bundle in Relate WASM
 npm run cli -- query --demo acme "MATCH (d:Document) RETURN d.id AS doc, d.precedence AS tier ORDER BY d.precedence"
 
 # Export portable bundle.json + seed.cypher (for browser upload or 'relate serve' MCP)
 npm run cli -- export --demo acme --out ./exported-acme
 ```
 
-See [docs/mcp-setup.md](./docs/mcp-setup.md) for connecting exported `.cypher` seeds to `relate serve` for AI agent redlining.
+See [docs/mcp-setup.md](./docs/mcp-setup.md) for loading exported `seed.cypher` scripts into `relate serve` so MCP clients can inspect the graph and draft redlines.
 
 ---
 
-## Running Tests & Production Build
+## Optional AI Layer (Off by Default)
 
-```bash
-npm run check            # tsc --noEmit + Vitest + production build (the verification gate)
-npm test                 # Vitest unit & live Relate WASM integration tests
-npm run build            # Type-checks and builds the static workbench into dist/
-npm run generate:samples # Regenerates the .docx/.zip packs in public/samples/
-```
+- **384d Neural Embeddings:** Toggle `64d` / `384d neural` in the workbench top bar to run local MiniLM (`Xenova/all-MiniLM-L6-v2` via `@huggingface/transformers`, ~23 MB browser-cached). Your selected profile persists in `localStorage` and computed clause vectors cache in IndexedDB keyed by SHA-256 hash.
+- **Grounded Trap Advisory:** Connect **Local Ollama**, an **OpenAI-compatible** endpoint, or **Anthropic Claude** to generate plain-English briefs and redline copy.
+
+> [!IMPORTANT]
+> API keys default to `sessionStorage` (cleared when the tab closes) and are persisted to `localStorage` only if you explicitly enable *"Remember API key in local storage on this device"*; keys are never written to IndexedDB or URLs. When requesting an AI Advisory, only the specific clauses, `DefinedTerm`s, and `Amendment`s cited by that Trap are sent—never unrelated sections of your bundle. See [ADR-0003](./docs/adr/0003-optional-grounded-ai-layer.md).
 
 ---
 
-## Architecture & Docs
+## Development
 
-- `src/core/` — Isomorphic TypeScript domain: deterministic parser, 64-dim local semantic embedder plus optional 384-dim MiniLM profile, Relate WASM adapter, Cypher seeder, 5-trap detector suite, What-If simulator, and built-in demo bundles.
-- `src/cli/` — Local Node.js CLI (`analyze`, `export`, `query`).
-- `src/web/` — React 19 + Vite + React Flow Forensic Legal Dossier workbench with Live Relate Cypher Console, responsive down to mobile (Traps / Graph / Inspector panes).
-- [GLOSSARY.md](./GLOSSARY.md) — Canonical domain vocabulary.
-- [docs/adr/](./docs/adr/) — Architectural Decision Records.
+| Command | Description |
+| :--- | :--- |
+| `npm run check` | Verification gate: `tsc --noEmit`, Vitest suite (including live WASM integration & AST regression guards), and production `vite build`. |
+| `npm test` | Run the Vitest test suite (`--fileParallelism=false`). |
+| `npm run build` | Type-check and build the static workbench into `dist/`. |
+| `npm run preview` | Preview the production Vite build locally. |
+| `npm run generate:samples` | Regenerate `.docx` / `.zip` sample packs in `public/samples/`. |
+
+**Additional Documentation:** [GLOSSARY.md](./GLOSSARY.md) • [docs/gotchas.md](./docs/gotchas.md) • [docs/mcp-setup.md](./docs/mcp-setup.md) • [docs/adr/](./docs/adr/)
