@@ -1,4 +1,4 @@
-import { embedText } from "./embedder.ts";
+import { assertFiniteVector, embedText } from "./embedder.ts";
 import type { RelateEngine } from "./relateEngine.ts";
 
 export interface HybridSearchHit {
@@ -33,7 +33,7 @@ export interface HybridSearchResult {
 export function runHybridContextSearch(
   engine: RelateEngine,
   query: string,
-  options?: { limit?: number; minScore?: number }
+  options?: { limit?: number; minScore?: number; queryVector?: number[] }
 ): HybridSearchResult {
   const trimmed = query.trim();
   const rawLimit = options?.limit;
@@ -59,7 +59,13 @@ export function runHybridContextSearch(
   }
 
   const t0 = performance.now();
-  const vec = embedText(trimmed);
+  let vec: number[];
+  if (options?.queryVector !== undefined) {
+    assertFiniteVector(options.queryVector, null, "Search queryVector");
+    vec = options.queryVector;
+  } else {
+    vec = embedText(trimmed);
+  }
   const vecCypher = `CALL db.index.vector.queryNodes('clause_vec', ${limit}, [${vec.join(", ")}]) YIELD node, score
 WHERE score >= ${minScore}
 RETURN node.id AS clauseId, node.doc_id AS docId, node.title AS title, score`;

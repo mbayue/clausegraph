@@ -76,10 +76,21 @@ export interface TermUsageEdge {
   termId: string;
 }
 
+export type EmbeddingProfileId = "deterministic-64" | "neural-minilm-384";
+
+export interface EmbeddingProfileConfig {
+  id: EmbeddingProfileId;
+  label: string;
+  dimensions: number;
+  semanticTrapThreshold: number;
+  searchMinScore: number;
+}
+
 export interface ContractBundle {
   id: string;
   name: string;
   description: string;
+  embeddingProfile?: EmbeddingProfileId;
   documents: DocumentNode[];
   clauses: ClauseNode[];
   definedTerms: DefinedTermNode[];

@@ -14,6 +14,7 @@
     "cli": "tsx src/cli/index.ts"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
     "@relate/relate-wasm": "^1.4.0",
     "@xyflow/react": "^12.6.0",
     "lucide-react": "^0.511.0",

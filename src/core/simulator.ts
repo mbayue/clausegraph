@@ -120,7 +120,13 @@ export function runWhatIfSimulationWithEngine(
   const start = performance.now();
   const mutatedBundle = applyRedlineMutations(bundle, mutations);
   const ephemeralEngine = seedRelateEngine(mutatedBundle);
-  const simulatedTraps = detectTraps(ephemeralEngine, mutatedBundle);
+  let simulatedTraps: Trap[];
+  try {
+    simulatedTraps = detectTraps(ephemeralEngine, mutatedBundle);
+  } catch (err) {
+    ephemeralEngine.dispose();
+    throw err;
+  }
   const elapsedMs = Math.round((performance.now() - start) * 10) / 10;
 
   const baseIds = new Set(baselineTraps.map((t) => t.id));

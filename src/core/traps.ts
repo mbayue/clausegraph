@@ -1,4 +1,10 @@
-import { embedText } from "./embedder.ts";
+import {
+  EMBEDDING_DIM,
+  assertFiniteVector,
+  embedText,
+  getBundleEmbeddingDim,
+  getBundleEmbeddingProfile,
+} from "./embedder.ts";
 import type { RelateEngine } from "./relateEngine.ts";
 import type { ContractBundle, Trap, TrapSeverity } from "./types.ts";
 
@@ -50,7 +56,14 @@ function formatDollars(amount: number): string {
   return `$${amount.toLocaleString("en-US")}`;
 }
 
-export function detectTraps(engine: RelateEngine, bundle: ContractBundle): Trap[] {
+export function detectTraps(
+  engine: RelateEngine,
+  bundle: ContractBundle,
+  options?: { semanticThreshold?: number }
+): Trap[] {
+  const semanticThreshold =
+    options?.semanticThreshold ?? getBundleEmbeddingProfile(bundle).semanticTrapThreshold;
+  const expectedDim = getBundleEmbeddingDim(bundle);
   const traps: Trap[] = [];
   const clashPairKeys = new Set<string>();
 
@@ -202,9 +215,19 @@ export function detectTraps(engine: RelateEngine, bundle: ContractBundle): Trap[
 
   for (const clause of bundle.clauses) {
     if (clause.topic === "DEFINITIONS") continue;
-    const vec = clause.embedding ?? embedText(`${clause.title} ${clause.body}`);
+    let vec: number[];
+    if (clause.embedding && clause.embedding.length > 0) {
+      assertFiniteVector(clause.embedding, expectedDim, `Clause ${clause.id}`);
+      vec = clause.embedding;
+    } else if (expectedDim === EMBEDDING_DIM) {
+      vec = embedText(`${clause.title} ${clause.body}`);
+    } else {
+      throw new Error(
+        `Missing ${expectedDim}-dim embedding for clause ${clause.id}; cannot query clause_vec.`
+      );
+    }
     const vecQuery = `CALL db.index.vector.queryNodes('clause_vec', 4, [${vec.join(", ")}]) YIELD node, score
-WHERE node.doc_id <> '${clause.docId.replace(/'/g, "\\'")}' AND score >= 0.72
+WHERE node.doc_id <> '${clause.docId.replace(/'/g, "\\'")}' AND score >= ${semanticThreshold}
 RETURN node.id AS matchId, node.doc_id AS matchDocId, node.title AS matchTitle, score`;
 
     const matches = engine.queryRows<{
@@ -249,7 +272,7 @@ RETURN node.id AS matchId, node.doc_id AS matchDocId, node.title AS matchTitle, 
       seenSemanticPairs.add(pairKey);
       const pct = Math.round(m.score * 100);
       const runnableVecCypher = `CALL db.index.vector.queryNodes('clause_vec', 4, [${vec.join(", ")}]) YIELD node, score
-WHERE node.doc_id <> '${clause.docId.replace(/'/g, "\\'")}' AND score >= 0.72
+WHERE node.doc_id <> '${clause.docId.replace(/'/g, "\\'")}' AND score >= ${semanticThreshold}
 RETURN node.id AS matchId, node.doc_id AS doc, node.title AS matchTitle, score`;
 
       traps.push({

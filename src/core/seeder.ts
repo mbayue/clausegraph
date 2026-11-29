@@ -1,4 +1,9 @@
-import { EMBEDDING_DIM, embedText } from "./embedder.ts";
+import {
+  EMBEDDING_DIM,
+  assertFiniteVector,
+  embedText,
+  getBundleEmbeddingDim,
+} from "./embedder.ts";
 import { RelateEngine } from "./relateEngine.ts";
 import type { ContractBundle } from "./types.ts";
 
@@ -16,12 +21,26 @@ function cypherNum(val: number | null | undefined): string {
   return String(val);
 }
 
-function cypherVec(vec: number[] | undefined, fallbackText: string): string {
-  const v = vec && vec.length === EMBEDDING_DIM ? vec : embedText(fallbackText);
-  return `[${v.join(", ")}]`;
+function cypherVec(
+  vec: number[] | undefined,
+  fallbackText: string,
+  expectedDim: number,
+  clauseId: string
+): string {
+  if (vec && vec.length > 0) {
+    assertFiniteVector(vec, expectedDim, `Clause ${clauseId}`);
+    return `[${vec.join(", ")}]`;
+  }
+  if (expectedDim !== EMBEDDING_DIM) {
+    throw new Error(
+      `Missing ${expectedDim}-dim embedding for clause ${clauseId}; re-embed the bundle before seeding.`
+    );
+  }
+  return `[${embedText(fallbackText).join(", ")}]`;
 }
 
 export function bundleToCypherScript(bundle: ContractBundle): string {
+  const embeddingDim = getBundleEmbeddingDim(bundle);
   const lines: string[] = [];
   lines.push(`// ClauseGraph Seed Script — ${bundle.name}`);
 
@@ -50,7 +69,12 @@ export function bundleToCypherScript(bundle: ContractBundle): string {
   }
 
   for (const clause of bundle.clauses) {
-    const vecStr = cypherVec(clause.embedding, `${clause.title} ${clause.body}`);
+    const vecStr = cypherVec(
+      clause.embedding,
+      `${clause.title} ${clause.body}`,
+      embeddingDim,
+      clause.id
+    );
     lines.push(
       `CREATE (:Clause {id: ${cypherStr(clause.id)}, doc_id: ${cypherStr(clause.docId)}, section_id: ${cypherStr(clause.sectionId)}, title: ${cypherStr(clause.title)}, body: ${cypherStr(clause.body)}, cap_amount: ${cypherNum(clause.capAmount)}, notice_days: ${cypherNum(clause.noticeDays)}, governing_law: ${cypherStr(clause.governingLaw)}, topic: ${cypherStr(clause.topic ?? "GENERAL")}, embedding: ${vecStr}});`
     );
@@ -115,7 +139,7 @@ export function bundleToCypherScript(bundle: ContractBundle): string {
 
   // Vector index for Relate hybrid semantic search (works in both WASM and `relate serve`)
   lines.push(
-    `CREATE VECTOR INDEX clause_vec FOR (c:Clause) ON (c.embedding) OPTIONS {indexConfig: {\`vector.dimensions\`: ${EMBEDDING_DIM}, \`vector.similarity_function\`: 'cosine'}};`
+    `CREATE VECTOR INDEX clause_vec FOR (c:Clause) ON (c.embedding) OPTIONS {indexConfig: {\`vector.dimensions\`: ${embeddingDim}, \`vector.similarity_function\`: 'cosine'}};`
   );
 
   return lines.join("\n");

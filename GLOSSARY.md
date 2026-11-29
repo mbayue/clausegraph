@@ -1,6 +1,6 @@
 # ClauseGraph
 
-A local-first contract intelligence domain that models multi-document legal agreements as a structural knowledge graph to detect cross-document contradictions, override chains, and drafting defects without sending private documents to external services.
+A local-first contract intelligence domain that models multi-document legal agreements as a structural knowledge graph to detect cross-document contradictions, override chains, and drafting defects—local-first by default, never sending private documents to external services unless the user explicitly enables an external AI provider.
 
 ## Language
 
@@ -71,4 +71,14 @@ _Avoid_: Full-text search, keyword lookup, RAG
 **Conflict Comparison**:
 A paired view of two or more Clauses involved in a single Trap that highlights their differing numeric, jurisdictional, or definitional obligations side by side.
 _Avoid_: Diff modal, split view
+
+### Optional AI
+
+**Embedding Profile**:
+The vectorization strategy—either deterministic legal-concept or local neural—used to populate the graph's semantic vector index for Hybrid Context Search and Silent Semantic Contradiction detection.
+_Avoid_: Model, vectorizer, encoder
+
+**Trap Advisory**:
+An optional, AI-generated plain-English risk summary, negotiation talking point, and suggested redline wording grounded strictly in a graph-proven Trap and its involved Clauses; it never creates, hides, or alters Trap detection or severity.
+_Avoid_: AI verdict, LLM trap, auto-redline
 

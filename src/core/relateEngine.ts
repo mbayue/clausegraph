@@ -55,6 +55,12 @@ export class RelateEngine {
     this.db = new RelateDb();
   }
 
+  private ensureActive(): void {
+    if (this.disposed) {
+      throw new Error("RelateEngine has already been disposed.");
+    }
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -62,17 +68,20 @@ export class RelateEngine {
   }
 
   execute(query: string, params?: Record<string, unknown> | null): CypherResultEnvelope {
+    this.ensureActive();
     const paramsJson = params ? JSON.stringify(params) : null;
     const raw = this.db.execute(query, paramsJson);
     return JSON.parse(raw) as CypherResultEnvelope;
   }
 
   executeRaw(query: string, params?: Record<string, unknown> | null): string {
+    this.ensureActive();
     const paramsJson = params ? JSON.stringify(params) : null;
     return this.db.execute(query, paramsJson);
   }
 
   executeScript(script: string, params?: Record<string, unknown> | null): CypherResultEnvelope[] {
+    this.ensureActive();
     const paramsJson = params ? JSON.stringify(params) : null;
     const rawList = this.db.executeScript(script, paramsJson);
     return rawList.map((raw) => JSON.parse(raw) as CypherResultEnvelope);

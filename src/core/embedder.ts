@@ -1,4 +1,89 @@
+import type {
+  ContractBundle,
+  EmbeddingProfileConfig,
+  EmbeddingProfileId,
+} from "./types.ts";
+
 export const EMBEDDING_DIM = 64;
+export const NEURAL_EMBEDDING_DIM = 384;
+
+export const EMBEDDING_PROFILES: Record<EmbeddingProfileId, EmbeddingProfileConfig> = {
+  "deterministic-64": {
+    id: "deterministic-64",
+    label: "Deterministic 64-dim",
+    dimensions: EMBEDDING_DIM,
+    semanticTrapThreshold: 0.72,
+    searchMinScore: 0.25,
+  },
+  "neural-minilm-384": {
+    id: "neural-minilm-384",
+    label: "Local Neural 384-dim (MiniLM)",
+    dimensions: NEURAL_EMBEDDING_DIM,
+    semanticTrapThreshold: 0.72,
+    searchMinScore: 0.65,
+  },
+};
+
+export function assertFiniteVector(
+  vec: readonly number[],
+  expectedDim: number | null,
+  context: string
+): void {
+  if (vec.length === 0) {
+    throw new Error(`${context}: embedding vector must not be empty.`);
+  }
+  if (expectedDim !== null && vec.length !== expectedDim) {
+    throw new Error(
+      `${context}: expected ${expectedDim} dimensions, got ${vec.length}.`
+    );
+  }
+  for (let i = 0; i < vec.length; i++) {
+    const v = vec[i];
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      throw new Error(
+        `${context}: embedding element at index ${i} must be a finite number.`
+      );
+    }
+  }
+}
+
+export function getBundleEmbeddingDim(bundle: ContractBundle): number {
+  let detectedDim: number | null = null;
+  for (const clause of bundle.clauses) {
+    if (!clause.embedding || clause.embedding.length === 0) continue;
+    assertFiniteVector(clause.embedding, detectedDim, `Clause ${clause.id}`);
+    if (detectedDim === null) {
+      detectedDim = clause.embedding.length;
+    }
+  }
+  if (detectedDim !== null) {
+    if (
+      bundle.embeddingProfile &&
+      EMBEDDING_PROFILES[bundle.embeddingProfile] &&
+      EMBEDDING_PROFILES[bundle.embeddingProfile].dimensions !== detectedDim
+    ) {
+      throw new Error(
+        `Bundle "${bundle.id}" declares embeddingProfile "${bundle.embeddingProfile}" (${EMBEDDING_PROFILES[bundle.embeddingProfile].dimensions}d) but clauses have ${detectedDim}d vectors.`
+      );
+    }
+    return detectedDim;
+  }
+  if (bundle.embeddingProfile && EMBEDDING_PROFILES[bundle.embeddingProfile]) {
+    return EMBEDDING_PROFILES[bundle.embeddingProfile].dimensions;
+  }
+  return EMBEDDING_DIM;
+}
+
+export function getBundleEmbeddingProfile(bundle: ContractBundle): EmbeddingProfileConfig {
+  const dim = getBundleEmbeddingDim(bundle);
+  if (bundle.embeddingProfile && EMBEDDING_PROFILES[bundle.embeddingProfile]) {
+    return EMBEDDING_PROFILES[bundle.embeddingProfile];
+  }
+  if (dim === NEURAL_EMBEDDING_DIM) {
+    return EMBEDDING_PROFILES["neural-minilm-384"];
+  }
+  return EMBEDDING_PROFILES["deterministic-64"];
+}
 
 const LEGAL_CONCEPT_BUCKETS: ReadonlyArray<readonly string[]> = [
   ["liability", "cap", "aggregate", "damages", "limitation", "consequential", "unlimited", "recoverable", "exposure"],
