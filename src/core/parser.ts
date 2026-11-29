@@ -43,7 +43,16 @@ function inferDocMeta(input: RawDocumentInput): {
 
   const explicitId = headerSlice.match(/^Doc-ID:\s*([A-Za-z0-9_-]+)/im)?.[1];
   const explicitPrec = headerSlice.match(/^Precedence:\s*(\d+)/im)?.[1];
-  const explicitTitle = headerSlice.match(/^#\s+(.+)$/m)?.[1]?.trim();
+  const firstLine = headerSlice.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim();
+  const isSectionOrMetaLine = (line: string): boolean =>
+    /^(?:#{1,6}\s+|(?:Doc-ID|Precedence|Parties):|(?:Section|Clause|Article)\s+\d+|\d+(?:\.\d+)*\.?\s+)/i.test(
+      line
+    );
+  const explicitTitle =
+    headerSlice.match(/^#\s+(.+)$/m)?.[1]?.trim() ??
+    (explicitId && firstLine && !isSectionOrMetaLine(firstLine)
+      ? firstLine
+      : undefined);
 
   let docType: DocType = input.docType ?? "OTHER";
   let defaultPrec = 1;

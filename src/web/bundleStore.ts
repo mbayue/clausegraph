@@ -83,10 +83,14 @@ export function getSavedActiveBundleId(): string | null {
   }
 }
 
-export function saveActiveBundleId(id: string): void {
+export function saveActiveBundleId(id: string | null): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(ACTIVE_ID_KEY, id);
+    if (id) {
+      window.localStorage.setItem(ACTIVE_ID_KEY, id);
+    } else {
+      window.localStorage.removeItem(ACTIVE_ID_KEY);
+    }
   } catch {
     // Ignore restricted storage environments
   }

@@ -8,15 +8,17 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "vitest run",
+    "test": "vitest run --fileParallelism=false",
     "test:watch": "vitest",
-    "check": "tsc --noEmit && vitest run && vite build",
-    "cli": "tsx src/cli/index.ts"
+    "check": "tsc --noEmit && vitest run --fileParallelism=false && vite build",
+    "cli": "tsx src/cli/index.ts",
+    "generate:samples": "tsx scripts/generate-samples.ts"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.2",
     "@relate/relate-wasm": "^1.4.0",
     "@xyflow/react": "^12.6.0",
+    "jszip": "^3.10.2",
     "lucide-react": "^0.511.0",
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^5.2.133",
@@ -29,7 +31,6 @@
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
-    "jszip": "^3.10.2",
     "tailwindcss": "^4.1.4",
     "tsx": "^4.19.3",
     "typescript": "^5.8.3",
