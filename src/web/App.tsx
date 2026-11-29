@@ -11,9 +11,11 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   FileText,
   RotateCcw,
   Scale,
+  Search,
   Trash2,
   Upload,
   X,
@@ -22,11 +24,16 @@ import { DEMO_BUNDLES } from "../core/demoBundles.ts";
 import { parseContractBundle, type RawDocumentInput } from "../core/parser.ts";
 import { extractPdfText } from "../core/pdfExtract.ts";
 import { initRelateBrowser, type RelateEngine } from "../core/relateEngine.ts";
-import { seedRelateEngine } from "../core/seeder.ts";
+import {
+  runHybridContextSearch,
+  type HybridSearchResult,
+} from "../core/search.ts";
+import { bundleToCypherScript, seedRelateEngine } from "../core/seeder.ts";
 import {
   generateRedlineMemo,
   mergeParamOverride,
   runWhatIfSimulationWithEngine,
+  setDocumentPrecedence,
 } from "../core/simulator.ts";
 import { detectTraps } from "../core/traps.ts";
 import type {
@@ -96,6 +103,11 @@ export function App() {
   const [copiedMemo, setCopiedMemo] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResult, setSearchResult] = useState<HybridSearchResult | null>(
+    null
+  );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -169,16 +181,70 @@ export function App() {
     [mutations, selectedClauseId]
   );
 
+  // Re-run active Hybrid Context Search if the graph changes while searching
+  useEffect(() => {
+    if (!activeEngine || !searchQuery.trim()) {
+      setSearchResult(null);
+      return;
+    }
+    try {
+      setSearchResult(runHybridContextSearch(activeEngine, searchQuery));
+    } catch {
+      setSearchResult(null);
+    }
+  }, [activeEngine, searchQuery]);
+
   const { nodes, edges } = useMemo(
     () =>
       buildFlowGraph(
         displayedBundle,
         displayedTraps,
-        activeTrap,
-        selectedClauseId
+        searchResult ? null : activeTrap,
+        selectedClauseId,
+        searchResult
+          ? {
+              nodeIds: searchResult.highlightedNodeIds,
+              edges: searchResult.highlightedEdges,
+            }
+          : null
       ),
-    [displayedBundle, displayedTraps, activeTrap, selectedClauseId]
+    [displayedBundle, displayedTraps, activeTrap, selectedClauseId, searchResult]
   );
+
+  const conflictClauses = useMemo(() => {
+    if (!activeTrap || activeTrap.involvedClauseIds.length < 2) return [];
+    const seen = new Set<string>();
+    return activeTrap.involvedClauseIds
+      .filter((id) => {
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      })
+      .map(
+        (id) =>
+          displayedBundle.clauses.find((c) => c.id === id) ??
+          baseBundle.clauses.find((c) => c.id === id)
+      )
+      .filter((c): c is NonNullable<typeof c> => Boolean(c));
+  }, [activeTrap, displayedBundle, baseBundle]);
+
+  const handleChangePrecedence = (docId: string, tier: number) => {
+    setBaseBundle((prev) => setDocumentPrecedence(prev, docId, tier));
+    setMutations([]);
+  };
+
+  const downloadSeedCypher = () => {
+    const script = bundleToCypherScript(displayedBundle);
+    const blob = new Blob([script], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${displayedBundle.id || "clausegraph"}-seed.cypher`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
 
   const switchBundle = (id: string) => {
     const demo = DEMO_BUNDLES.find((b) => b.id === id);
@@ -367,7 +433,37 @@ export function App() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-[#F6F8FA] text-[#0F172A] overflow-hidden">
+    <div
+      className="h-screen flex flex-col bg-[#F6F8FA] text-[#0F172A] overflow-hidden relative"
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!isDragging) setIsDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragging(false);
+        if (e.dataTransfer.files?.length) {
+          void handleUploadFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      {isDragging && (
+        <div className="absolute inset-0 z-50 bg-[#0F172A]/50 backdrop-blur-xs flex items-center justify-center p-6 pointer-events-none">
+          <div className="rounded-xl border-2 border-dashed border-[#60A5FA] bg-white px-8 py-6 text-center shadow-lg">
+            <Upload className="w-7 h-7 mx-auto text-[#1D4ED8]" aria-hidden="true" />
+            <div className="mt-2 text-[16px] font-semibold text-[#0F172A]">
+              Drop contracts to analyze locally
+            </div>
+            <p className="mt-1 text-[13px] text-[#475569]">
+              Supports .md, .txt, .pdf, and ClauseGraph .json bundles
+            </p>
+          </div>
+        </div>
+      )}
+
       <a
         href="#main-graph"
         className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:top-2 focus:left-2 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[#1D4ED8] focus:text-white focus:text-[13px] focus:font-semibold"
@@ -376,8 +472,8 @@ export function App() {
       </a>
 
       {/* Single-line architectural top bar */}
-      <header className="h-14 px-5 border-b border-[#DCE3EC] bg-white flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-4 min-w-0">
+      <header className="h-14 px-5 border-b border-[#DCE3EC] bg-white flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2.5 shrink-0">
             <div className="w-8 h-8 rounded-lg bg-[#0F172A] text-white flex items-center justify-center">
               <Scale className="w-4 h-4" aria-hidden="true" />
@@ -397,7 +493,7 @@ export function App() {
             aria-label="Select contract bundle"
             value={bundleId}
             onChange={(e) => switchBundle(e.target.value)}
-            className="text-[13px] font-medium bg-[#F6F8FA] border border-[#CBD5E1] rounded-md px-3 py-1.5 text-[#0F172A] max-w-[280px] truncate cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:border-[#1D4ED8]"
+            className="text-[13px] font-medium bg-[#F6F8FA] border border-[#CBD5E1] rounded-md px-3 py-1.5 text-[#0F172A] max-w-[230px] truncate cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:border-[#1D4ED8]"
           >
             <optgroup label="Demo bundles">
               {DEMO_BUNDLES.map((b) => (
@@ -434,8 +530,36 @@ export function App() {
             className="inline-flex items-center gap-1.5 text-[13px] font-medium px-3 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
           >
             <Upload className="w-3.5 h-3.5 text-[#475569]" aria-hidden="true" />
-            {uploading ? "Parsing…" : "Upload files"}
+            {uploading ? "Parsing…" : "Upload"}
           </button>
+
+          {/* Hybrid Context Search (Relate Vector + 1-hop Graph) */}
+          <div className="relative hidden md:flex items-center w-[240px] lg:w-[290px]">
+            <Search
+              className="w-3.5 h-3.5 text-[#64748B] absolute left-3 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              name="hybridSearch"
+              type="search"
+              autoComplete="off"
+              aria-label="Hybrid Context Search across clauses"
+              placeholder="Search by meaning (e.g. breach)…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full pl-8 pr-7 py-1.5 text-[13px] rounded-md border border-[#CBD5E1] bg-[#F6F8FA] text-[#0F172A] placeholder:text-[#64748B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:bg-white focus-visible:border-[#1D4ED8]"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                aria-label="Clear search"
+                className="absolute right-2 p-0.5 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center gap-4 shrink-0" aria-live="polite">
@@ -592,11 +716,21 @@ export function App() {
             )}
           </div>
 
-          {/* Precedence hierarchy */}
-          <div className="border-t border-[#DCE3EC] px-4 py-3 bg-[#F6F8FA] shrink-0">
-            <h3 className="text-[13px] font-semibold text-[#0F172A] mb-2">
-              Precedence hierarchy
-            </h3>
+          {/* Precedence hierarchy (editable tiers + seed.cypher export) */}
+          <div className="border-t border-[#DCE3EC] px-4 py-3 bg-[#F6F8FA] shrink-0 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-[13px] font-semibold text-[#0F172A]">
+                Precedence hierarchy
+              </h3>
+              <button
+                type="button"
+                onClick={downloadSeedCypher}
+                className="inline-flex items-center gap-1 text-[13px] font-medium text-[#1D4ED8] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                seed.cypher
+              </button>
+            </div>
             <div className="space-y-1.5">
               {[...displayedBundle.documents]
                 .sort((a, b) => a.precedence - b.precedence)
@@ -607,17 +741,26 @@ export function App() {
                   return (
                     <div
                       key={doc.id}
-                      className="flex items-center justify-between text-[13px]"
+                      className="flex items-center justify-between gap-2 text-[13px]"
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-mono-code font-semibold text-[#475569]">
-                          T{doc.precedence}
-                        </span>
+                        <select
+                          aria-label={`Precedence tier for ${doc.id}`}
+                          value={doc.precedence}
+                          onChange={(e) =>
+                            handleChangePrecedence(doc.id, Number(e.target.value))
+                          }
+                          className="font-mono-code text-[13px] font-semibold bg-white border border-[#CBD5E1] rounded px-1.5 py-0.5 text-[#0F172A] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40"
+                        >
+                          <option value={1}>T1</option>
+                          <option value={2}>T2</option>
+                          <option value={3}>T3</option>
+                        </select>
                         <span className="font-medium text-[#0F172A] truncate">
                           {doc.id}
                         </span>
                       </div>
-                      <span className="text-[#475569]">
+                      <span className="text-[#475569] shrink-0">
                         {count} clause{count === 1 ? "" : "s"}
                       </span>
                     </div>
@@ -629,7 +772,64 @@ export function App() {
 
         {/* Center canvas: Interactive contract graph */}
         <main id="main-graph" className="flex-1 relative min-w-0 bg-[#F6F8FA]">
-          {activeTrap && (
+          {searchResult ? (
+            <div className="absolute top-3.5 left-4 right-4 z-10 pointer-events-none flex justify-center">
+              <div className="pointer-events-auto max-w-2xl w-full rounded-lg border border-[#BFDBFE] bg-white/95 backdrop-blur-sm shadow-sm px-4 py-3 space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="text-[13px] text-[#0F172A]">
+                    <span className="font-semibold text-[#1D4ED8]">
+                      Hybrid context search
+                    </span>{" "}
+                    · {searchResult.hits.length} match
+                    {searchResult.hits.length === 1 ? "" : "es"} + 1-hop
+                    neighbors ({searchResult.elapsedMs}ms)
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setCypherOpen(true)}
+                      className="text-[13px] font-medium px-2.5 py-1 rounded-md bg-[#0F172A] text-white hover:bg-[#1E293B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 smooth-interactive cursor-pointer"
+                    >
+                      Inspect vector Cypher
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery("")}
+                      aria-label="Clear search focus"
+                      className="p-1 rounded text-[#475569] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+                {searchResult.hits.length > 0 ? (
+                  <div className="flex flex-wrap gap-x-4 gap-y-1">
+                    {searchResult.hits.map((hit) => (
+                      <button
+                        key={hit.clauseId}
+                        type="button"
+                        onClick={() => setSelectedClauseId(hit.clauseId)}
+                        className="text-[13px] text-left hover:underline cursor-pointer"
+                      >
+                        <span className="font-mono-code font-semibold text-[#1D4ED8]">
+                          {Math.round(hit.score * 100)}%
+                        </span>{" "}
+                        <span className="font-mono-code text-[#0F172A]">
+                          {hit.clauseId}
+                        </span>{" "}
+                        <span className="text-[#475569]">{hit.title}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[13px] text-[#475569]">
+                    No clauses matched above threshold. Try terms like liability,
+                    breach, arbitration, or indemnity.
+                  </p>
+                )}
+              </div>
+            </div>
+          ) : activeTrap ? (
             <div className="absolute top-3.5 left-4 right-4 z-10 pointer-events-none flex justify-center">
               <div className="pointer-events-auto max-w-2xl w-full rounded-lg border border-[#DCE3EC] bg-white/95 backdrop-blur-sm shadow-sm px-4 py-3 flex items-start justify-between gap-4">
                 <div className="min-w-0">
@@ -677,7 +877,7 @@ export function App() {
                 </div>
               </div>
             </div>
-          )}
+          ) : null}
 
           <ReactFlow
             nodes={nodes}
@@ -728,6 +928,86 @@ export function App() {
           </div>
 
           <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-5">
+            {/* Conflict Comparison when active Trap spans 2+ clauses */}
+            {conflictClauses.length >= 2 && activeTrap && (
+              <div className="pb-4 border-b border-[#DCE3EC] space-y-2.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h3 className="text-[13px] font-semibold text-[#0F172A]">
+                    Conflict comparison ({conflictClauses.length} clauses)
+                  </h3>
+                  <span className="text-[13px] text-[#475569]">
+                    Select to edit
+                  </span>
+                </div>
+                <div
+                  role="tablist"
+                  aria-label="Conflicting clauses"
+                  className="inline-flex w-full rounded-md border border-[#CBD5E1] bg-[#F6F8FA] p-0.5"
+                >
+                  {conflictClauses.map((c) => {
+                    const isCurrent = selectedClause?.id === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isCurrent}
+                        onClick={() => setSelectedClauseId(c.id)}
+                        className={`flex-1 py-1 px-2 text-[13px] font-mono-code font-medium rounded smooth-interactive cursor-pointer truncate ${
+                          isCurrent
+                            ? "bg-white text-[#1D4ED8] shadow-xs"
+                            : "text-[#475569] hover:text-[#0F172A]"
+                        }`}
+                      >
+                        {c.id}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="space-y-2">
+                  {conflictClauses.map((c) => {
+                    const doc = displayedBundle.documents.find(
+                      (d) => d.id === c.docId
+                    );
+                    const facts: string[] = [];
+                    if (c.capAmount != null) {
+                      facts.push(
+                        c.capAmount === 0
+                          ? "Uncapped ($0)"
+                          : `Cap $${c.capAmount.toLocaleString("en-US")}`
+                      );
+                    }
+                    if (c.noticeDays != null) facts.push(`${c.noticeDays}d notice`);
+                    if (c.governingLaw) facts.push(c.governingLaw);
+                    return (
+                      <div
+                        key={c.id}
+                        className={`text-[13px] pl-2.5 border-l-2 ${
+                          selectedClause?.id === c.id
+                            ? "border-[#1D4ED8]"
+                            : "border-[#CBD5E1]"
+                        }`}
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-mono-code font-semibold text-[#0F172A]">
+                            {c.id} (T{doc?.precedence ?? 1})
+                          </span>
+                          {facts.length > 0 && (
+                            <span className="font-medium text-[#DC2626] truncate">
+                              {facts.join(" · ")}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[#475569] line-clamp-2 leading-snug mt-0.5">
+                          {c.body}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {selectedClause ? (
               <>
                 <div>
@@ -924,7 +1204,7 @@ export function App() {
       {/* Bottom Relate Cypher Console */}
       <CypherDrawer
         engine={activeEngine}
-        activeQuery={activeTrap?.cypherQuery ?? ""}
+        activeQuery={searchResult?.cypherQuery || activeTrap?.cypherQuery || ""}
         open={cypherOpen}
         onToggle={() => setCypherOpen((v) => !v)}
       />

@@ -2,6 +2,20 @@ import { seedRelateEngine } from "./seeder.ts";
 import { detectTraps } from "./traps.ts";
 import type { ContractBundle, RedlineMutation, SimulationResult, Trap } from "./types.ts";
 
+export function setDocumentPrecedence(
+  bundle: ContractBundle,
+  docId: string,
+  precedence: number
+): ContractBundle {
+  const clamped = Math.max(1, Math.min(5, Math.round(precedence)));
+  const clone: ContractBundle = structuredClone(bundle);
+  const doc = clone.documents.find((d) => d.id === docId);
+  if (doc) {
+    doc.precedence = clamped;
+  }
+  return clone;
+}
+
 export function mergeParamOverride(
   mutations: RedlineMutation[],
   clauseId: string,

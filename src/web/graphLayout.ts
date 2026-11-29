@@ -31,17 +31,25 @@ export interface TierHeaderNodeData extends Record<string, unknown> {
   tier: number;
 }
 
+export interface GraphFocusOverride {
+  nodeIds: string[];
+  edges: Array<{ source: string; target: string; label: string }>;
+}
+
 export function buildFlowGraph(
   bundle: ContractBundle,
   traps: Trap[],
   activeTrap: Trap | null,
-  selectedClauseId: string | null
+  selectedClauseId: string | null,
+  searchFocus?: GraphFocusOverride | null
 ): { nodes: Node[]; edges: Edge[] } {
   const nodes: Node[] = [];
   const edges: Edge[] = [];
 
-  const highlightedNodes = new Set<string>(activeTrap?.involvedNodeIds ?? []);
-  const hasFocus = activeTrap !== null;
+  const highlightedNodes = new Set<string>(
+    searchFocus ? searchFocus.nodeIds : (activeTrap?.involvedNodeIds ?? [])
+  );
+  const hasFocus = Boolean(searchFocus) || activeTrap !== null;
 
   // Map clause -> highest trap severity touching it
   const clauseSeverity = new Map<string, "CRITICAL" | "HIGH" | "MEDIUM">();
@@ -167,7 +175,9 @@ export function buildFlowGraph(
   }
 
   const activeEdgeKeys = new Set(
-    (activeTrap?.involvedEdges ?? []).map((e) => `${e.source}->${e.target}`)
+    (searchFocus ? searchFocus.edges : (activeTrap?.involvedEdges ?? [])).map(
+      (e) => `${e.source}->${e.target}`
+    )
   );
 
   // Structural edges: DEFINES

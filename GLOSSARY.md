@@ -61,3 +61,14 @@ _Avoid_: Edit, patch, diff
 **What-If Simulation**:
 An ephemeral re-evaluation of the Trap suite against a temporary graph clone containing one or more Redline Mutations, returning the exact set of resolved and newly introduced Traps.
 _Avoid_: Sandbox, dry run, preview
+
+### Exploration
+
+**Hybrid Context Search**:
+A natural-language lookup across a Contract Bundle that combines semantic vector similarity with one-hop structural graph traversal to surface both directly matching Clauses and the terms or sections connected to them.
+_Avoid_: Full-text search, keyword lookup, RAG
+
+**Conflict Comparison**:
+A paired view of two or more Clauses involved in a single Trap that highlights their differing numeric, jurisdictional, or definitional obligations side by side.
+_Avoid_: Diff modal, split view
+
