@@ -14,6 +14,7 @@ import {
   Cpu,
   Download,
   FileText,
+  FolderDown,
   RotateCcw,
   Scale,
   Search,
@@ -29,13 +30,13 @@ import {
   isLocalProviderUrl,
   type TrapAdvisory,
 } from "../core/ai/advisory.ts";
-import { DEMO_BUNDLES } from "../core/demoBundles.ts";
 import { extractWordText } from "../core/docxExtract.ts";
 import { EMBEDDING_DIM, EMBEDDING_PROFILES } from "../core/embedder.ts";
 import { embedQueryNeural, embedTextsNeural } from "../core/neuralEmbedder.ts";
 import { parseContractBundle, type RawDocumentInput } from "../core/parser.ts";
 import { extractPdfText } from "../core/pdfExtract.ts";
 import { initRelateBrowser, type RelateEngine } from "../core/relateEngine.ts";
+import { extractZipDocuments } from "../core/zipExtract.ts";
 import {
   runHybridContextSearch,
   type HybridSearchResult,
@@ -69,6 +70,7 @@ import {
   saveCustomBundle,
 } from "./bundleStore.ts";
 import { AiSettingsModal } from "./components/AiSettingsModal.tsx";
+import { CustomSelect, type CustomSelectOption } from "./components/CustomSelect.tsx";
 import { CypherDrawer } from "./components/CypherDrawer.tsx";
 import {
   ClauseFlowNode,
@@ -76,6 +78,8 @@ import {
   TermFlowNode,
   TierHeaderNode,
 } from "./components/GraphNodes.tsx";
+import { SamplePacksList } from "./components/SamplePacksList.tsx";
+import { SamplePacksModal } from "./components/SamplePacksModal.tsx";
 import { buildFlowGraph } from "./graphLayout.ts";
 
 const NODE_TYPES: NodeTypes = {
@@ -84,6 +88,14 @@ const NODE_TYPES: NodeTypes = {
   missingNode: MissingFlowNode,
   tierHeader: TierHeaderNode,
 };
+
+const PRECEDENCE_TIER_OPTIONS: CustomSelectOption[] = [
+  { value: "1", shortLabel: "T1", label: "Tier 1", hint: "Base" },
+  { value: "2", shortLabel: "T2", label: "Tier 2", hint: "Schedule / DPA" },
+  { value: "3", shortLabel: "T3", label: "Tier 3", hint: "Addendum" },
+  { value: "4", shortLabel: "T4", label: "Tier 4", hint: "Higher override" },
+  { value: "5", shortLabel: "T5", label: "Tier 5", hint: "Highest" },
+];
 
 function formatTopicLabel(topic: string | null | undefined): string {
   if (!topic) return "General";
@@ -115,18 +127,10 @@ export function App() {
   const userSelectedRef = useRef(false);
 
   const [customBundles, setCustomBundles] = useState<ContractBundle[]>([]);
-  const [bundleId, setBundleId] = useState<string>(() => {
-    const savedId = initialSavedIdRef.current;
-    if (savedId && DEMO_BUNDLES.some((b) => b.id === savedId)) {
-      return savedId;
-    }
-    return DEMO_BUNDLES[0].id;
-  });
-  const [baseBundle, setBaseBundle] = useState<ContractBundle>(() => {
-    const savedId = initialSavedIdRef.current;
-    const foundDemo = DEMO_BUNDLES.find((b) => b.id === savedId);
-    return (foundDemo ?? DEMO_BUNDLES[0]).build();
-  });
+  const [bundleId, setBundleId] = useState<string | null>(null);
+  const [baseBundle, setBaseBundle] = useState<ContractBundle | null>(null);
+  const [samplesModalOpen, setSamplesModalOpen] = useState(false);
+
   const [baselineState, setBaselineState] = useState<{
     bundle: ContractBundle;
     engine: RelateEngine;
@@ -143,6 +147,15 @@ export function App() {
 
   const [activeTrapId, setActiveTrapId] = useState<string | null>(null);
   const [selectedClauseId, setSelectedClauseId] = useState<string | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<"inspect" | "advisory">("inspect");
+  const [mobilePane, setMobilePane] = useState<"traps" | "graph" | "inspector">("graph");
+  const [isXl, setIsXl] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 1280px)").matches
+      : true
+  );
+  const [capDraft, setCapDraft] = useState<string>("");
+  const [noticeDraft, setNoticeDraft] = useState<string>("");
   const [cypherOpen, setCypherOpen] = useState(false);
   const [copiedMemo, setCopiedMemo] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -180,9 +193,23 @@ export function App() {
   const memoCopyTimerRef = useRef<number | null>(null);
   const redlineCopyTimerRef = useRef<number | null>(null);
 
+  const inspectTabRef = useRef<HTMLButtonElement | null>(null);
+  const advisoryTabRef = useRef<HTMLButtonElement | null>(null);
+  const samplesButtonRef = useRef<HTMLButtonElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Hydrate uploaded deals from IndexedDB on startup without clobbering user actions
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia("(min-width: 1280px)");
+    setIsXl(mql.matches);
+    const onChange = (e: MediaQueryListEvent) => setIsXl(e.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
+
+  // Hydrate previously uploaded bundles from IndexedDB (empty start otherwise)
   useEffect(() => {
     let cancelled = false;
     loadAllCustomBundles().then((stored) => {
@@ -198,6 +225,8 @@ export function App() {
         if (match) {
           setBundleId(match.id);
           setBaseBundle(match);
+        } else {
+          saveActiveBundleId(null);
         }
       }
     });
@@ -221,7 +250,7 @@ export function App() {
 
   // Populate local MiniLM 384-dim vectors when user opts into neural embeddings
   useEffect(() => {
-    if (embeddingProfile !== "neural-minilm-384") {
+    if (embeddingProfile !== "neural-minilm-384" || !baseBundle) {
       setNeuralState((prev) =>
         prev.loading ? { loading: false, error: prev.error } : prev
       );
@@ -273,7 +302,7 @@ export function App() {
           error:
             err instanceof Error
               ? err.message
-              : "Failed to load local MiniLM neural embedder.",
+              : "Failed to load local neural embedder.",
         });
         setEmbeddingProfile("deterministic-64");
       });
@@ -283,7 +312,8 @@ export function App() {
     };
   }, [embeddingProfile, baseBundle]);
 
-  const seededBaseBundle = useMemo<ContractBundle>(() => {
+  const seededBaseBundle = useMemo<ContractBundle | null>(() => {
+    if (!baseBundle) return null;
     const cache = neuralVectorCacheRef.current;
     const allCached =
       embeddingProfile === "neural-minilm-384" &&
@@ -317,7 +347,12 @@ export function App() {
 
   // Effect 1: Build baseline Relate engine whenever seededBaseBundle changes
   useEffect(() => {
-    if (!wasmReady) return;
+    if (!wasmReady || !seededBaseBundle) {
+      setBaselineState(null);
+      setActiveEngineState(null);
+      setSimulation(null);
+      return;
+    }
     let createdEngine: RelateEngine | null = null;
     try {
       const baseEngine = seedRelateEngine(seededBaseBundle);
@@ -332,7 +367,6 @@ export function App() {
         profile,
       });
 
-      // Preserve current trap/clause focus across profile toggles when still valid
       setActiveTrapId((prev) =>
         prev && baseDetected.some((t) => t.id === prev)
           ? prev
@@ -360,9 +394,14 @@ export function App() {
     };
   }, [wasmReady, seededBaseBundle]);
 
-  // Effect 2: Synchronize active engine + What-If simulation only against matching baseline
+  // Effect 2: Synchronize active engine + What-If simulation against matching baseline
   useEffect(() => {
-    if (!wasmReady || !baselineState || baselineState.bundle !== seededBaseBundle) {
+    if (
+      !wasmReady ||
+      !seededBaseBundle ||
+      !baselineState ||
+      baselineState.bundle !== seededBaseBundle
+    ) {
       return;
     }
     if (mutations.length === 0) {
@@ -412,11 +451,18 @@ export function App() {
     [displayedTraps, activeTrapId]
   );
 
+  // Fall back to Inspect tab if trap focus clears or Hybrid Search takes over
+  useEffect(() => {
+    if (!activeTrap || searchResult) {
+      setInspectorTab("inspect");
+    }
+  }, [activeTrap, searchResult]);
+
   const selectedClause = useMemo(() => {
-    if (!selectedClauseId) return null;
+    if (!selectedClauseId || !displayedBundle) return null;
     return (
       displayedBundle.clauses.find((c) => c.id === selectedClauseId) ??
-      seededBaseBundle.clauses.find((c) => c.id === selectedClauseId) ??
+      seededBaseBundle?.clauses.find((c) => c.id === selectedClauseId) ??
       null
     );
   }, [displayedBundle, seededBaseBundle, selectedClauseId]);
@@ -429,6 +475,15 @@ export function App() {
       ),
     [mutations, selectedClauseId]
   );
+
+  useEffect(() => {
+    setCapDraft(
+      selectedClause?.capAmount != null ? String(selectedClause.capAmount) : ""
+    );
+    setNoticeDraft(
+      selectedClause?.noticeDays != null ? String(selectedClause.noticeDays) : ""
+    );
+  }, [selectedClause?.id, selectedClause?.capAmount, selectedClause?.noticeDays]);
 
   // Debounced Hybrid Context Search synced with atomic active engine & profile
   useEffect(() => {
@@ -473,25 +528,26 @@ export function App() {
     };
   }, [activeEngineState, searchQuery]);
 
-  const { nodes, edges } = useMemo(
-    () =>
-      buildFlowGraph(
-        displayedBundle,
-        displayedTraps,
-        searchResult ? null : activeTrap,
-        selectedClauseId,
-        searchResult
-          ? {
-              nodeIds: searchResult.highlightedNodeIds,
-              edges: searchResult.highlightedEdges,
-            }
-          : null
-      ),
-    [displayedBundle, displayedTraps, activeTrap, selectedClauseId, searchResult]
-  );
+  const { nodes, edges } = useMemo(() => {
+    if (!displayedBundle) return { nodes: [], edges: [] };
+    return buildFlowGraph(
+      displayedBundle,
+      displayedTraps,
+      searchResult ? null : activeTrap,
+      selectedClauseId,
+      searchResult
+        ? {
+            nodeIds: searchResult.highlightedNodeIds,
+            edges: searchResult.highlightedEdges,
+          }
+        : null
+    );
+  }, [displayedBundle, displayedTraps, activeTrap, selectedClauseId, searchResult]);
 
   const conflictClauses = useMemo(() => {
-    if (!activeTrap || activeTrap.involvedClauseIds.length < 2) return [];
+    if (!activeTrap || !displayedBundle || activeTrap.involvedClauseIds.length < 2) {
+      return [];
+    }
     const seen = new Set<string>();
     return activeTrap.involvedClauseIds
       .filter((id) => {
@@ -502,12 +558,13 @@ export function App() {
       .map(
         (id) =>
           displayedBundle.clauses.find((c) => c.id === id) ??
-          baseBundle.clauses.find((c) => c.id === id)
+          baseBundle?.clauses.find((c) => c.id === id)
       )
       .filter((c): c is NonNullable<typeof c> => Boolean(c));
   }, [activeTrap, displayedBundle, baseBundle]);
 
   const handleChangePrecedence = (docId: string, tier: number) => {
+    if (!baseBundle) return;
     const updated = setDocumentPrecedence(baseBundle, docId, tier);
     setBaseBundle(updated);
     setMutations([]);
@@ -522,16 +579,20 @@ export function App() {
   };
 
   const deleteCurrentCustomBundle = () => {
-    if (!customBundles.some((b) => b.id === bundleId)) return;
+    if (!bundleId || !customBundles.some((b) => b.id === bundleId)) return;
     userSelectedRef.current = true;
     const idToDelete = bundleId;
-    setCustomBundles((prev) => prev.filter((b) => b.id !== idToDelete));
-    setBundleId(DEMO_BUNDLES[0].id);
-    saveActiveBundleId(DEMO_BUNDLES[0].id);
+    const remaining = customBundles.filter((b) => b.id !== idToDelete);
+    setCustomBundles(remaining);
+    const fallback = remaining[remaining.length - 1] ?? null;
+    setBundleId(fallback?.id ?? null);
+    saveActiveBundleId(fallback?.id ?? null);
     setMutations([]);
     setActiveTrapId(null);
     setSelectedClauseId(null);
-    setBaseBundle(DEMO_BUNDLES[0].build());
+    setBaseBundle(fallback);
+    setSearchQuery("");
+    setSearchResult(null);
     void deleteCustomBundle(idToDelete).then((res) => {
       if (!res.ok && res.error) setUploadError(res.error);
     });
@@ -543,9 +604,11 @@ export function App() {
     setSearchError(null);
     setActiveTrapId(trap.id);
     setSelectedClauseId(trap.involvedClauseIds[0] ?? null);
+    setMobilePane("inspector");
   };
 
   const downloadSeedCypher = () => {
+    if (!displayedBundle) return;
     const script = bundleToCypherScript(displayedBundle);
     const blob = new Blob([script], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -564,24 +627,17 @@ export function App() {
 
   const switchBundle = (id: string) => {
     userSelectedRef.current = true;
-    const demo = DEMO_BUNDLES.find((b) => b.id === id);
-    if (demo) {
-      setBundleId(id);
-      saveActiveBundleId(id);
-      setMutations([]);
-      setActiveTrapId(null);
-      setSelectedClauseId(null);
-      setBaseBundle(demo.build());
-      return;
-    }
     const custom = customBundles.find((b) => b.id === id);
     if (custom) {
       setBundleId(id);
       saveActiveBundleId(id);
       setMutations([]);
       setActiveTrapId(null);
-      setSelectedClauseId(custom.clauses[0]?.id ?? null);
+      setSelectedClauseId(null);
       setBaseBundle(custom);
+      setSearchQuery("");
+      setSearchResult(null);
+      setMobilePane("graph");
     }
   };
 
@@ -595,8 +651,12 @@ export function App() {
     saveActiveBundleId(bundle.id);
     setMutations([]);
     setActiveTrapId(null);
-    setSelectedClauseId(bundle.clauses[0]?.id ?? null);
+    setSelectedClauseId(null);
     setBaseBundle(bundle);
+    setSearchQuery("");
+    setSearchResult(null);
+    setSamplesModalOpen(false);
+    setMobilePane("graph");
     void saveCustomBundle(bundle).then((res) => {
       if (!res.ok && res.error) setUploadError(res.error);
     });
@@ -638,7 +698,10 @@ export function App() {
 
       const rawInputs: RawDocumentInput[] = [];
       for (const file of fileArray) {
-        if (/\.pdf$/i.test(file.name)) {
+        if (/\.zip$/i.test(file.name)) {
+          const buf = new Uint8Array(await file.arrayBuffer());
+          rawInputs.push(...(await extractZipDocuments(buf, file.name)));
+        } else if (/\.pdf$/i.test(file.name)) {
           const buf = new Uint8Array(await file.arrayBuffer());
           const content = await extractPdfText(buf);
           rawInputs.push({ filename: file.name, content });
@@ -646,9 +709,13 @@ export function App() {
           const buf = new Uint8Array(await file.arrayBuffer());
           const content = await extractWordText(buf, file.name);
           rawInputs.push({ filename: file.name, content });
-        } else {
+        } else if (/\.(?:md|markdown|txt)$/i.test(file.name)) {
           const content = await file.text();
           rawInputs.push({ filename: file.name, content });
+        } else {
+          throw new Error(
+            `Unsupported file type for "${file.name}". Upload .docx, .zip, .pdf, .md, .txt, or .json files.`
+          );
         }
       }
 
@@ -737,6 +804,7 @@ export function App() {
   }, []);
 
   const copyRedlineMemo = async () => {
+    if (!baseBundle) return;
     const simResult: SimulationResult =
       simulation ?? {
         baselineTraps,
@@ -761,7 +829,7 @@ export function App() {
   };
 
   const currentAdvisoryKey = useMemo(() => {
-    if (!activeTrap) return null;
+    if (!activeTrap || !displayedBundle) return null;
     const precSig = displayedBundle.documents
       .map((d) => `${d.id}:${d.precedence}`)
       .join(",");
@@ -776,14 +844,7 @@ export function App() {
       precSig,
       JSON.stringify(mutations),
     ].join("::");
-  }, [
-    activeTrap,
-    displayedBundle.id,
-    displayedBundle.embeddingProfile,
-    displayedBundle.documents,
-    aiSettings,
-    mutations,
-  ]);
+  }, [activeTrap, displayedBundle, aiSettings, mutations]);
 
   useEffect(() => {
     setAdvisoryError(null);
@@ -795,7 +856,12 @@ export function App() {
   }, [currentAdvisoryKey]);
 
   const handleSaveAiSettings = (next: StoredAiSettings) => {
-    if (!next.enabled || next.kind !== aiSettings.kind || next.baseUrl !== aiSettings.baseUrl || next.model !== aiSettings.model) {
+    if (
+      !next.enabled ||
+      next.kind !== aiSettings.kind ||
+      next.baseUrl !== aiSettings.baseUrl ||
+      next.model !== aiSettings.model
+    ) {
       advisoryAbortRef.current?.abort();
       advisoryAbortRef.current = null;
       setAdvisoryLoadingKey(null);
@@ -808,7 +874,7 @@ export function App() {
   };
 
   const handleGenerateAdvisory = async () => {
-    if (!activeTrap || !currentAdvisoryKey) return;
+    if (!activeTrap || !displayedBundle || !currentAdvisoryKey) return;
     if (!isAiAdvisoryReady(aiSettings)) {
       setAiSettingsOpen(true);
       return;
@@ -833,7 +899,7 @@ export function App() {
     } catch (err) {
       if (controller.signal.aborted) return;
       setAdvisoryError(
-        err instanceof Error ? err.message : "Failed to generate AI Advisory."
+        err instanceof Error ? err.message : "Failed to generate AI advisory."
       );
     } finally {
       if (advisoryAbortRef.current === controller) {
@@ -843,9 +909,26 @@ export function App() {
     }
   };
 
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      const next =
+        e.key === "Home"
+          ? "inspect"
+          : e.key === "End"
+            ? "advisory"
+            : inspectorTab === "inspect"
+              ? "advisory"
+              : "inspect";
+      setInspectorTab(next);
+      (next === "inspect" ? inspectTabRef.current : advisoryTabRef.current)?.focus();
+    }
+  };
+
   const onNodeClick = useCallback((_: React.MouseEvent, node: Node) => {
     if (node.type === "clauseNode") {
       setSelectedClauseId(node.id);
+      setMobilePane("inspector");
     }
   }, []);
 
@@ -853,7 +936,7 @@ export function App() {
     return (
       <div className="h-screen flex items-center justify-center p-8 bg-[#F6F8FA]">
         <div className="max-w-md rounded-xl border border-[#FECACA] bg-white p-6 shadow-sm">
-          <h1 className="text-[18px] font-semibold text-[#DC2626]">
+          <h1 className="text-[16px] font-semibold text-[#B91C1C]">
             Relate WASM initialization failed
           </h1>
           <p className="mt-2 text-[14px] text-[#475569] font-mono-code">
@@ -863,6 +946,110 @@ export function App() {
       </div>
     );
   }
+
+  const workspaceSearch = (
+    <div
+      className={`relative flex items-center min-w-0 ${
+        isXl ? "w-[215px]" : "flex-1"
+      }`}
+    >
+      <Search
+        className="w-3.5 h-3.5 text-[#475569] absolute left-2.5 pointer-events-none"
+        aria-hidden="true"
+      />
+      <input
+        name="hybridSearch"
+        type="text"
+        role="searchbox"
+        autoComplete="off"
+        spellCheck={false}
+        aria-label="Hybrid Context Search across clauses"
+        placeholder="Search clauses…"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        className="w-full pl-8 pr-7 py-1.5 text-[13px] rounded-md border border-[#CBD5E1] bg-white xl:bg-[#F6F8FA] text-[#0F172A] placeholder:text-[#475569] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:bg-white focus-visible:border-[#1D4ED8]"
+      />
+      {searchQuery && (
+        <button
+          type="button"
+          onClick={() => setSearchQuery("")}
+          aria-label="Clear search"
+          className="absolute right-2 p-0.5 rounded text-[#475569] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+
+  const workspaceEmbeddingToggle = (
+    <div
+      role="group"
+      aria-label="Embedding profile for clause vector index"
+      className="inline-flex items-center rounded-md border border-[#CBD5E1] bg-white xl:bg-[#F6F8FA] p-0.5 shrink-0"
+    >
+      <button
+        type="button"
+        onClick={() => {
+          setNeuralState({ loading: false, error: null });
+          setEmbeddingProfile("deterministic-64");
+        }}
+        aria-pressed={activeEngineState?.profile !== "neural-minilm-384"}
+        title="Instant deterministic 64-dim legal-concept embeddings (zero downloads)"
+        className={`px-2 py-1 text-[13px] font-medium rounded transition-[color,background-color] duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 ${
+          embeddingProfile === "deterministic-64"
+            ? "bg-[#EFF3F8] xl:bg-white text-[#0F172A] shadow-2xs"
+            : "text-[#475569] hover:text-[#0F172A]"
+        }`}
+      >
+        64d
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setNeuralState((prev) => ({ ...prev, error: null }));
+          setEmbeddingProfile("neural-minilm-384");
+        }}
+        aria-pressed={activeEngineState?.profile === "neural-minilm-384"}
+        aria-busy={neuralState.loading}
+        aria-label="Local Neural 384-dim Embedding Profile"
+        title="Local neural 384-dim MiniLM embeddings via in-browser ONNX (~23 MB cached)"
+        className={`inline-flex items-center gap-1 px-2 py-1 text-[13px] font-medium rounded transition-[color,background-color] duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 ${
+          embeddingProfile === "neural-minilm-384"
+            ? "bg-[#1D4ED8] text-white shadow-2xs"
+            : "text-[#475569] hover:text-[#0F172A]"
+        }`}
+      >
+        <Cpu className="w-3.5 h-3.5" aria-hidden="true" />
+        {neuralState.loading ? (
+          <span className="tabular-nums">
+            MiniLM{" "}
+            <span className="hidden xl:inline">
+              {neuralState.progress ?? "…"}%
+            </span>
+          </span>
+        ) : (
+          <span>
+            384d<span className="hidden xl:inline"> neural</span>
+          </span>
+        )}
+      </button>
+    </div>
+  );
+
+  const workspaceSamplesButton = (
+    <button
+      ref={samplesButtonRef}
+      type="button"
+      onClick={() => setSamplesModalOpen(true)}
+      aria-label="Download sample Word packs"
+      title="Download sample Word (.docx) packs"
+      className="inline-flex items-center gap-1.5 text-[13px] font-medium px-2 sm:px-2.5 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
+    >
+      <FolderDown className="w-3.5 h-3.5 text-[#475569]" aria-hidden="true" />
+      <span className="hidden sm:inline">Samples</span>
+    </button>
+  );
 
   return (
     <div
@@ -890,10 +1077,10 @@ export function App() {
           <div className="rounded-xl border-2 border-dashed border-[#60A5FA] bg-white px-8 py-6 text-center shadow-lg">
             <Upload className="w-7 h-7 mx-auto text-[#1D4ED8]" aria-hidden="true" />
             <div className="mt-2 text-[16px] font-semibold text-[#0F172A]">
-              Drop contracts to analyze locally
+              Drop documents to analyze locally
             </div>
             <p className="mt-1 text-[13px] text-[#475569]">
-              Supports .md, .txt, .pdf, .docx, and ClauseGraph .json bundles
+              Supports .docx, .zip, .pdf, .md, .txt, and ClauseGraph .json bundles
             </p>
           </div>
         </div>
@@ -901,16 +1088,32 @@ export function App() {
 
       <a
         href="#main-graph"
+        onClick={() => setMobilePane("graph")}
         className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:top-2 focus:left-2 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[#1D4ED8] focus:text-white focus:text-[13px] focus:font-semibold"
       >
-        Skip to contract graph
+        Skip to workspace
       </a>
 
+      <input
+        ref={fileInputRef}
+        name="contractFiles"
+        aria-label="Upload contract documents"
+        type="file"
+        multiple
+        accept=".md,.txt,.pdf,.docx,.doc,.json,.zip"
+        className="hidden"
+        onChange={(e) => handleUploadFiles(e.target.files)}
+      />
+
       {/* Single-line architectural top bar */}
-      <header className="h-14 px-4 border-b border-[#DCE3EC] bg-white flex items-center justify-between gap-2.5 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+      <header className="h-14 px-3 sm:px-4 xl:px-5 border-b border-[#DCE3EC] bg-white flex items-center justify-between gap-2 xl:gap-3 shrink-0">
+        <div className="flex items-center gap-2 xl:gap-2.5 min-w-0 flex-1">
           <div className="flex items-center gap-2 shrink-0">
-            <div className="w-8 h-8 rounded-lg bg-[#0F172A] text-white flex items-center justify-center">
+            <div
+              className={`w-8 h-8 rounded-lg bg-[#0F172A] text-white items-center justify-center ${
+                baseBundle ? "hidden sm:flex" : "flex"
+              }`}
+            >
               <Scale className="w-4 h-4" aria-hidden="true" />
             </div>
             <h1
@@ -921,213 +1124,187 @@ export function App() {
             </h1>
           </div>
 
-          <div className="h-5 w-px bg-[#DCE3EC] hidden sm:block" />
-
-          <select
-            name="contractBundle"
-            aria-label="Select contract bundle"
-            value={bundleId}
-            onChange={(e) => switchBundle(e.target.value)}
-            className="text-[13px] font-medium bg-[#F6F8FA] border border-[#CBD5E1] rounded-md px-2.5 py-1.5 text-[#0F172A] min-w-[96px] max-w-[125px] xl:max-w-[195px] truncate cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:border-[#1D4ED8]"
-          >
-            <optgroup label="Demo bundles">
-              {DEMO_BUNDLES.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.name}
-                </option>
-              ))}
-            </optgroup>
-            {customBundles.length > 0 && (
-              <optgroup label="Uploaded deals">
-                {customBundles.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-          </select>
-
-          {customBundles.some((b) => b.id === bundleId) && (
-            <button
-              type="button"
-              onClick={deleteCurrentCustomBundle}
-              aria-label="Remove uploaded deal"
-              title="Remove uploaded deal"
-              className="p-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#475569] hover:text-[#DC2626] hover:border-[#FECACA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
-            >
-              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
+          {(baseBundle || (customBundles.length > 0 && Boolean(bundleId))) && (
+            <div className="h-5 w-px bg-[#DCE3EC] hidden sm:block" />
           )}
 
-          <input
-            ref={fileInputRef}
-            name="contractFiles"
-            aria-label="Upload contract files"
-            type="file"
-            multiple
-            accept=".md,.txt,.pdf,.docx,.doc,.json"
-            className="hidden"
-            onChange={(e) => handleUploadFiles(e.target.files)}
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={uploading}
-            aria-busy={uploading}
-            className="inline-flex items-center gap-1.5 text-[13px] font-medium px-2.5 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
-          >
-            <Upload className="w-3.5 h-3.5 text-[#475569]" aria-hidden="true" />
-            {uploading ? "Parsing…" : "Upload"}
-          </button>
+          {customBundles.length > 0 && bundleId && (
+            <>
+              <CustomSelect
+                name="contractBundle"
+                ariaLabel="Select uploaded contract bundle"
+                value={bundleId}
+                options={customBundles.map((b) => ({
+                  value: b.id,
+                  label: b.name,
+                  hint: `${b.documents.length}d`,
+                }))}
+                onChange={switchBundle}
+                className="flex-1 min-w-[84px] max-w-[148px] sm:flex-none sm:max-w-[185px] xl:max-w-[215px]"
+                buttonClassName="w-full bg-[#F6F8FA] px-2 xl:px-2.5 py-1.5"
+                menuClassName="min-w-[240px] max-w-[min(360px,calc(100vw-2rem))]"
+              />
 
-          {/* Hybrid Context Search (Relate Vector + 1-hop Graph) */}
-          <div className="relative flex items-center min-w-[92px] w-[110px] lg:w-[130px] xl:w-[210px]">
-            <Search
-              className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              name="hybridSearch"
-              type="text"
-              role="searchbox"
-              autoComplete="off"
-              aria-label="Hybrid Context Search across clauses"
-              placeholder="Search clauses…"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-8 pr-7 py-1.5 text-[13px] rounded-md border border-[#CBD5E1] bg-[#F6F8FA] text-[#0F172A] placeholder:text-[#64748B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:bg-white focus-visible:border-[#1D4ED8]"
-            />
-            {searchQuery && (
               <button
                 type="button"
-                onClick={() => setSearchQuery("")}
-                aria-label="Clear search"
-                className="absolute right-2 p-0.5 rounded text-[#64748B] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
+                onClick={deleteCurrentCustomBundle}
+                aria-label="Remove uploaded bundle"
+                title="Remove uploaded bundle"
+                className="p-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#475569] hover:text-[#B91C1C] hover:border-[#FECACA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
               >
-                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
-            )}
-          </div>
+            </>
+          )}
 
-          {/* Embedding Profile toggle (Deterministic 64d vs Local Neural MiniLM 384d) */}
-          <div
-            role="group"
-            aria-label="Embedding profile for clause vector index"
-            className="inline-flex items-center rounded-md border border-[#CBD5E1] bg-[#F6F8FA] p-0.5 shrink-0"
-          >
+          {baseBundle && (
+            <>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploading}
+                aria-busy={uploading}
+                aria-label={uploading ? "Parsing documents" : "Upload contracts"}
+                title="Upload additional contract files"
+                className="inline-flex items-center gap-1.5 text-[13px] font-medium px-2.5 xl:px-3 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] smooth-interactive cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40"
+              >
+                <Upload className="w-3.5 h-3.5 text-[#475569]" aria-hidden="true" />
+                <span className="hidden sm:inline">
+                  {uploading ? "Parsing…" : "Upload"}
+                </span>
+              </button>
+
+              {isXl && (
+                <>
+                  {workspaceSamplesButton}
+                  {workspaceSearch}
+                  {workspaceEmbeddingToggle}
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0" aria-live="polite">
+          {displayedBundle ? (
+            <>
+              {simulation ? (
+                <div className="hidden sm:flex items-center gap-2 text-[13px] tabular-nums">
+                  <span className="font-semibold text-[#15803D]">
+                    -{simulation.resolvedTraps.length} resolved
+                  </span>
+                  {simulation.newTraps.length > 0 && (
+                    <span className="font-semibold text-[#B91C1C]">
+                      +{simulation.newTraps.length} new
+                    </span>
+                  )}
+                  <span className="hidden xl:inline text-[#475569]">
+                    {simulation.elapsedMs}ms
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMutations([])}
+                    aria-label="Reset simulation"
+                    title="Reset simulation"
+                    className="p-1 rounded text-[#475569] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : (
+                <span className="hidden sm:inline text-[13px] font-semibold text-[#B91C1C] tabular-nums">
+                  {displayedTraps.length} trap
+                  {displayedTraps.length === 1 ? "" : "s"} found
+                </span>
+              )}
+
+              <button
+                type="button"
+                onClick={copyRedlineMemo}
+                aria-label={copiedMemo ? "Copied redline memo" : "Export redline memo"}
+                className="inline-flex items-center gap-1.5 text-[13px] font-semibold px-2.5 sm:px-3 py-1.5 rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 focus-visible:ring-offset-1 smooth-interactive cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                {copiedMemo ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">Copied memo</span>
+                    <span className="sm:hidden">Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      Export<span className="hidden xl:inline"> redline</span>
+                      <span className="hidden sm:inline"> memo</span>
+                    </span>
+                  </>
+                )}
+              </button>
+            </>
+          ) : (
+            <span className="text-[13px] text-[#475569]">
+              {wasmReady ? "Local WASM ready" : "Initializing engine…"}
+            </span>
+          )}
+        </div>
+      </header>
+
+      {baseBundle && !isXl && (
+        <div
+          aria-label="Workspace tools"
+          className="px-3 sm:px-4 py-2 border-b border-[#DCE3EC] bg-[#F6F8FA] flex items-center gap-2 shrink-0"
+        >
+          {workspaceSearch}
+          {workspaceEmbeddingToggle}
+          {workspaceSamplesButton}
+        </div>
+      )}
+
+      {displayedBundle && (
+        <nav
+          aria-label="Workspace panes"
+          className="lg:hidden px-3 py-2 border-b border-[#DCE3EC] bg-white shrink-0"
+        >
+          <div className="grid grid-cols-3 rounded-md border border-[#CBD5E1] bg-[#F6F8FA] p-0.5">
             <button
               type="button"
-              onClick={() => {
-                setNeuralState({ loading: false, error: null });
-                setEmbeddingProfile("deterministic-64");
-              }}
-              aria-pressed={activeEngineState?.profile !== "neural-minilm-384"}
-              title="Instant deterministic 64-dim legal-concept embeddings (zero downloads)"
-              className={`px-2 py-1 text-[12px] font-medium rounded transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 ${
-                embeddingProfile === "deterministic-64"
-                  ? "bg-white text-[#0F172A] shadow-2xs"
-                  : "text-[#475569] hover:text-[#0F172A]"
-              }`}
-            >
-              64d
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setNeuralState((prev) => ({ ...prev, error: null }));
-                setEmbeddingProfile("neural-minilm-384");
-              }}
-              aria-pressed={activeEngineState?.profile === "neural-minilm-384"}
-              aria-busy={neuralState.loading}
-              aria-label="Local Neural 384-dim Embedding Profile"
-              title="Local neural 384-dim MiniLM embeddings via in-browser ONNX (~23 MB cached)"
-              className={`inline-flex items-center gap-1 px-2 py-1 text-[12px] font-medium rounded transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 ${
-                embeddingProfile === "neural-minilm-384"
+              aria-pressed={mobilePane === "traps"}
+              onClick={() => setMobilePane("traps")}
+              className={`py-1.5 px-2 text-[13px] font-medium rounded transition-[color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer tabular-nums ${
+                mobilePane === "traps"
                   ? "bg-[#1D4ED8] text-white shadow-2xs"
                   : "text-[#475569] hover:text-[#0F172A]"
               }`}
             >
-              <Cpu className="w-3 h-3" aria-hidden="true" />
-              {neuralState.loading ? (
-                <span>
-                  MiniLM <span className="hidden xl:inline">{neuralState.progress ?? "…"}%</span>
-                </span>
-              ) : (
-                <span>
-                  384d<span className="hidden xl:inline"> Neural</span>
-                </span>
-              )}
+              Traps ({displayedTraps.length})
+            </button>
+            <button
+              type="button"
+              aria-pressed={mobilePane === "graph"}
+              onClick={() => setMobilePane("graph")}
+              className={`py-1.5 px-2 text-[13px] font-medium rounded transition-[color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer ${
+                mobilePane === "graph"
+                  ? "bg-[#1D4ED8] text-white shadow-2xs"
+                  : "text-[#475569] hover:text-[#0F172A]"
+              }`}
+            >
+              Graph
+            </button>
+            <button
+              type="button"
+              aria-pressed={mobilePane === "inspector"}
+              onClick={() => setMobilePane("inspector")}
+              className={`py-1.5 px-2 text-[13px] font-medium rounded transition-[color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer ${
+                mobilePane === "inspector"
+                  ? "bg-[#1D4ED8] text-white shadow-2xs"
+                  : "text-[#475569] hover:text-[#0F172A]"
+              }`}
+            >
+              Inspector
             </button>
           </div>
-        </div>
-
-        <div className="flex items-center gap-2.5 shrink-0" aria-live="polite">
-          {simulation ? (
-            <div className="flex items-center gap-2 text-[13px]">
-              <span className="font-semibold text-[#15803D]">
-                -{simulation.resolvedTraps.length} resolved
-              </span>
-              {simulation.newTraps.length > 0 && (
-                <span className="font-semibold text-[#DC2626]">
-                  +{simulation.newTraps.length} new
-                </span>
-              )}
-              <span className="hidden xl:inline text-[#475569]">{simulation.elapsedMs}ms</span>
-              <button
-                type="button"
-                onClick={() => setMutations([])}
-                aria-label="Reset simulation"
-                title="Reset simulation"
-                className="p-1 rounded text-[#475569] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          ) : (
-            <span className="text-[13px] font-semibold text-[#DC2626]">
-              {displayedTraps.length} trap{displayedTraps.length === 1 ? "" : "s"} found
-            </span>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setAiSettingsOpen(true)}
-            aria-label="Configure optional AI Advisory settings"
-            title="Optional AI Advisory (Local Ollama or BYOK)"
-            className="inline-flex items-center gap-1.5 text-[13px] font-medium px-2.5 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-[#1D4ED8]" aria-hidden="true" />
-            <span>AI</span>
-            {isAiAdvisoryReady(aiSettings) && (
-              <span
-                className="w-1.5 h-1.5 rounded-full bg-[#15803D]"
-                aria-hidden="true"
-              />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={copyRedlineMemo}
-            className="inline-flex items-center gap-1.5 text-[13px] font-semibold px-3 py-1.5 rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 focus-visible:ring-offset-1 smooth-interactive cursor-pointer shrink-0 whitespace-nowrap"
-          >
-            {copiedMemo ? (
-              <>
-                <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                Copied memo
-              </>
-            ) : (
-              <>
-                <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>
-                  Export<span className="hidden xl:inline"> redline</span> memo
-                </span>
-              </>
-            )}
-          </button>
-        </div>
-      </header>
+        </nav>
+      )}
 
       {neuralState.loading && (
         <div
@@ -1138,7 +1315,10 @@ export function App() {
           <span>
             Preparing 384-dim neural Embedding Profile and indexing clauses…
             {typeof neuralState.progress === "number" && (
-              <span aria-hidden="true"> ({neuralState.progress}%)</span>
+              <span aria-hidden="true" className="tabular-nums">
+                {" "}
+                ({neuralState.progress}%)
+              </span>
             )}
           </span>
         </div>
@@ -1151,7 +1331,8 @@ export function App() {
           className="px-5 py-2.5 bg-[#FFFBEB] border-b border-[#FDE68A] text-[13px] text-[#B45309] flex items-center justify-between gap-3"
         >
           <span>
-            Local neural embeddings unavailable ({neuralState.error}). Continuing with Deterministic 64-dim index.
+            Local neural embeddings unavailable ({neuralState.error}). Continuing
+            with deterministic 64-dim index.
           </span>
           <button
             type="button"
@@ -1168,16 +1349,16 @@ export function App() {
         <div
           role="alert"
           aria-live="polite"
-          className="px-5 py-2.5 bg-[#FEF2F2] border-b border-[#FECACA] text-[13px] text-[#DC2626] flex items-center justify-between"
+          className="px-5 py-2.5 bg-[#FEF2F2] border-b border-[#FECACA] text-[13px] text-[#B91C1C] flex items-center justify-between"
         >
           <span>
-            Upload error: {uploadError.replace(/\.+$/, "")}. Try selecting .md,
-            .txt, .pdf, .docx, or .json files.
+            {uploadError.replace(/\.+$/, "")}. Check your .docx, .pdf, .md,
+            .txt, or .json input and retry.
           </span>
           <button
             type="button"
             onClick={() => setUploadError(null)}
-            aria-label="Dismiss upload error"
+            aria-label="Dismiss error"
             className="p-1 rounded text-[#991B1B] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626]/40 cursor-pointer"
           >
             <X className="w-4 h-4" aria-hidden="true" />
@@ -1188,656 +1369,553 @@ export function App() {
       {/* 3-pane workspace */}
       <div className="flex-1 flex min-h-0">
         {/* Left rail: Trap inbox + Precedence hierarchy */}
-        <aside className="w-[332px] border-r border-[#DCE3EC] bg-white flex flex-col min-h-0 shrink-0">
-          <div className="px-4 py-3 border-b border-[#DCE3EC] flex items-baseline justify-between">
-            <h2 className="text-[14px] font-semibold text-[#0F172A]">
-              Trap inbox ({displayedTraps.length})
-            </h2>
-            {activeTrap && (
-              <button
-                type="button"
-                onClick={() => setActiveTrapId(null)}
-                className="text-[13px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+        {displayedBundle && (
+          <aside
+            id="pane-traps"
+            aria-labelledby="pane-traps-heading"
+            className={`${
+              mobilePane === "traps" ? "flex" : "hidden"
+            } lg:flex w-full lg:w-[280px] xl:w-[332px] lg:border-r border-[#DCE3EC] bg-white flex-col min-h-0 shrink-0`}
+          >
+            <div className="px-4 py-3 border-b border-[#DCE3EC] flex items-baseline justify-between">
+              <h2
+                id="pane-traps-heading"
+                className="text-[16px] font-semibold text-[#0F172A] tabular-nums"
               >
-                Show all
-              </button>
-            )}
-          </div>
-
-          <div className="flex-1 overflow-y-auto overscroll-contain divide-y divide-[#EFF3F8]">
-            {!wasmReady && (
-              <div className="p-5 text-[14px] text-[#475569]">
-                Initializing Relate WASM engine…
-              </div>
-            )}
-
-            {wasmReady && displayedTraps.length === 0 && (
-              <div className="p-5 space-y-1.5">
-                <div className="flex items-center gap-2 text-[14px] font-semibold text-[#15803D]">
-                  <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-                  No traps detected
-                </div>
-                <p className="text-[13px] text-[#475569] leading-relaxed">
-                  Select any clause in the graph to read its text, or upload two
-                  or more related documents to check for cross-document
-                  contradictions.
-                </p>
-              </div>
-            )}
-
-            {simulation &&
-              simulation.newTraps.map((trap) => (
-                <TrapRow
-                  key={trap.id}
-                  trap={trap}
-                  active={activeTrapId === trap.id}
-                  statusTag="New from redline"
-                  onClick={() => selectTrap(trap)}
-                />
-              ))}
-
-            {displayedTraps
-              .filter(
-                (t) => !simulation?.newTraps.some((nt) => nt.id === t.id)
-              )
-              .map((trap) => (
-                <TrapRow
-                  key={trap.id}
-                  trap={trap}
-                  active={activeTrapId === trap.id}
-                  onClick={() => selectTrap(trap)}
-                />
-              ))}
-
-            {simulation && simulation.resolvedTraps.length > 0 && (
-              <div className="px-4 py-3 bg-[#F0FDF4]/60 space-y-2">
-                <div className="text-[13px] font-semibold text-[#15803D]">
-                  Resolved ({simulation.resolvedTraps.length})
-                </div>
-                {simulation.resolvedTraps.map((trap) => (
-                  <div
-                    key={trap.id}
-                    className="flex items-center gap-2 text-[13px] text-[#15803D]"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span className="line-through">{trap.title}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Precedence hierarchy (editable tiers + seed.cypher export) */}
-          <div className="border-t border-[#DCE3EC] px-4 py-3 bg-[#F6F8FA] shrink-0 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-[13px] font-semibold text-[#0F172A]">
-                Precedence hierarchy
-              </h3>
-              <button
-                type="button"
-                onClick={downloadSeedCypher}
-                className="inline-flex items-center gap-1 text-[13px] font-medium text-[#1D4ED8] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                seed.cypher
-              </button>
-            </div>
-            <div className="space-y-1.5">
-              {[...displayedBundle.documents]
-                .sort((a, b) => a.precedence - b.precedence)
-                .map((doc) => {
-                  const count = displayedBundle.clauses.filter(
-                    (c) => c.docId === doc.id
-                  ).length;
-                  return (
-                    <div
-                      key={doc.id}
-                      className="flex items-center justify-between gap-2 text-[13px]"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <select
-                          aria-label={`Precedence tier for ${doc.id}`}
-                          value={doc.precedence}
-                          onChange={(e) =>
-                            handleChangePrecedence(doc.id, Number(e.target.value))
-                          }
-                          className="font-mono-code text-[13px] font-semibold bg-white border border-[#CBD5E1] rounded px-1.5 py-0.5 text-[#0F172A] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40"
-                        >
-                          <option value={1}>T1</option>
-                          <option value={2}>T2</option>
-                          <option value={3}>T3</option>
-                          <option value={4}>T4</option>
-                          <option value={5}>T5</option>
-                        </select>
-                        <span className="font-medium text-[#0F172A] truncate">
-                          {doc.id}
-                        </span>
-                      </div>
-                      <span className="text-[#475569] shrink-0">
-                        {count} clause{count === 1 ? "" : "s"}
-                      </span>
-                    </div>
-                  );
-                })}
-            </div>
-          </div>
-        </aside>
-
-        {/* Center canvas: Interactive contract graph */}
-        <main id="main-graph" className="flex-1 relative min-w-0 bg-[#F6F8FA]">
-          {searchError ? (
-            <div className="absolute top-3.5 left-4 right-4 z-10 pointer-events-none flex justify-center">
-              <div
-                role="alert"
-                aria-live="polite"
-                className="pointer-events-auto max-w-2xl w-full rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 flex items-center justify-between gap-3 text-[13px] text-[#DC2626] shadow-sm"
-              >
-                <span>Search error: {searchError}</span>
+                Trap inbox ({displayedTraps.length})
+              </h2>
+              {activeTrap && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setSearchQuery("");
-                    setSearchError(null);
-                  }}
-                  aria-label="Dismiss search error"
-                  className="p-1 rounded text-[#991B1B] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626]/40 cursor-pointer"
+                  onClick={() => setActiveTrapId(null)}
+                  className="text-[13px] font-medium text-[#1D4ED8] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded smooth-interactive cursor-pointer"
                 >
-                  <X className="w-4 h-4" aria-hidden="true" />
+                  Show all
+                </button>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto overscroll-contain divide-y divide-[#EFF3F8]">
+              {wasmReady && displayedTraps.length === 0 && (
+                <div className="p-5 space-y-1.5">
+                  <div className="flex items-center gap-2 text-[14px] font-semibold text-[#15803D]">
+                    <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                    No traps detected
+                  </div>
+                  <p className="text-[13px] text-[#475569] leading-relaxed">
+                    Select any clause in the graph to read its text, or upload two
+                    or more related documents to check for cross-document
+                    contradictions.
+                  </p>
+                </div>
+              )}
+
+              {simulation &&
+                simulation.newTraps.map((trap) => (
+                  <TrapRow
+                    key={trap.id}
+                    trap={trap}
+                    active={activeTrapId === trap.id}
+                    statusTag="New from redline"
+                    onClick={() => selectTrap(trap)}
+                  />
+                ))}
+
+              {displayedTraps
+                .filter(
+                  (t) => !simulation?.newTraps.some((nt) => nt.id === t.id)
+                )
+                .map((trap) => (
+                  <TrapRow
+                    key={trap.id}
+                    trap={trap}
+                    active={activeTrapId === trap.id}
+                    onClick={() => selectTrap(trap)}
+                  />
+                ))}
+
+              {simulation && simulation.resolvedTraps.length > 0 && (
+                <div className="px-4 py-3 bg-[#F0FDF4]/60 space-y-2">
+                  <div className="text-[13px] font-semibold text-[#15803D] tabular-nums">
+                    Resolved ({simulation.resolvedTraps.length})
+                  </div>
+                  {simulation.resolvedTraps.map((trap) => (
+                    <div
+                      key={trap.id}
+                      className="flex items-center gap-2 text-[13px] text-[#15803D]"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span className="line-through">{trap.title}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="border-t border-[#DCE3EC] px-4 py-3 bg-[#F6F8FA] shrink-0 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[13px] font-semibold text-[#0F172A]">
+                  Precedence hierarchy
+                </h3>
+                <button
+                  type="button"
+                  onClick={downloadSeedCypher}
+                  className="inline-flex items-center gap-1 text-[13px] font-medium text-[#1D4ED8] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  seed.cypher
                 </button>
               </div>
+              <div className="space-y-1.5">
+                {[...displayedBundle.documents]
+                  .sort((a, b) => a.precedence - b.precedence)
+                  .map((doc) => {
+                    const count = displayedBundle.clauses.filter(
+                      (c) => c.docId === doc.id
+                    ).length;
+                    return (
+                      <div
+                        key={doc.id}
+                        className="flex items-center justify-between gap-2 text-[13px]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <CustomSelect
+                            ariaLabel={`Precedence tier for ${doc.id}`}
+                            value={String(doc.precedence)}
+                            options={PRECEDENCE_TIER_OPTIONS}
+                            onChange={(val) =>
+                              handleChangePrecedence(doc.id, Number(val))
+                            }
+                            placement="top"
+                            buttonClassName="font-mono-code font-semibold px-1.5 py-0.5 tabular-nums min-w-[48px]"
+                            menuClassName="min-w-[185px]"
+                          />
+                          <span className="font-medium text-[#0F172A] truncate">
+                            {doc.id}
+                          </span>
+                        </div>
+                        <span className="text-[#475569] shrink-0 tabular-nums">
+                          {count} clause{count === 1 ? "" : "s"}
+                        </span>
+                      </div>
+                    );
+                  })}
+              </div>
             </div>
-          ) : searchResult ? (
-            <div className="absolute top-3.5 left-4 right-4 z-10 pointer-events-none flex justify-center">
-              <div className="pointer-events-auto max-w-2xl w-full rounded-lg border border-[#BFDBFE] bg-white/95 backdrop-blur-sm shadow-sm px-4 py-3 space-y-2">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="text-[13px] text-[#0F172A]">
-                    <span className="font-semibold text-[#1D4ED8]">
-                      Hybrid context search
-                    </span>{" "}
-                    · {searchResult.hits.length} match
-                    {searchResult.hits.length === 1 ? "" : "es"} + 1-hop
-                    neighbors ({searchResult.elapsedMs}ms)
+          </aside>
+        )}
+
+        {/* Center canvas: Empty-first Sample Packs stage OR interactive React Flow graph */}
+        <main
+          id="main-graph"
+          tabIndex={-1}
+          className={`${
+            !displayedBundle || mobilePane === "graph" ? "flex" : "hidden"
+          } lg:flex @container flex-1 flex-col relative min-w-0 min-h-0 bg-[#F6F8FA] focus:outline-none`}
+        >
+          {!displayedBundle ? (
+            <div className="flex-1 overflow-y-auto overscroll-contain flex px-5 py-6 sm:px-8 sm:py-7">
+              <div className="w-full max-w-4xl space-y-6 my-auto mx-auto">
+                <div className="space-y-3">
+                  <h2 className="text-[28px] sm:text-[32px] font-bold tracking-[-0.03em] leading-tight text-[#0F172A] text-balance">
+                    Upload a contract set to detect hidden traps
+                  </h2>
+                  <p className="text-[14px] text-[#475569] leading-relaxed max-w-[60ch]">
+                    Drop two or more related agreements (.docx, .zip, .pdf, .md,
+                    or .txt) to map cross-document term overrides, precedence
+                    clashes, and dangling citations locally in your browser.
+                  </p>
+                  <div className="pt-1 flex flex-wrap items-center gap-4">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={uploading}
+                      aria-busy={uploading}
+                      className="inline-flex items-center gap-2 text-[14px] font-semibold px-4 py-2.5 rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 focus-visible:ring-offset-2 smooth-interactive cursor-pointer"
+                    >
+                      <Upload className="w-4 h-4" aria-hidden="true" />
+                      {uploading ? "Parsing documents…" : "Upload contracts"}
+                    </button>
+                    <span className="text-[13px] text-[#475569]">
+                      Or download a .docx / .zip sample below and drop it anywhere
+                      in this window.
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  <h2 className="text-[16px] font-semibold text-[#0F172A]">
+                    Sample Word packs to test from scratch
+                  </h2>
+                  <SamplePacksList />
+                </div>
+
+                <div className="border-t border-[#DCE3EC] pt-5 space-y-2.5">
+                  <h2 className="text-[16px] font-semibold text-[#0F172A]">
+                    How it works
+                  </h2>
+                  <ol className="grid grid-cols-1 sm:grid-cols-3 gap-5 text-[14px] text-[#475569] leading-relaxed">
+                    <li>
+                      <span className="font-semibold text-[#0F172A]">1.</span>{" "}
+                      Download a sample Word (.docx) pack or pick your own
+                      agreements.
+                    </li>
+                    <li>
+                      <span className="font-semibold text-[#0F172A]">2.</span>{" "}
+                      Drop the files into the workspace to build the Relate
+                      graph locally in WebAssembly.
+                    </li>
+                    <li>
+                      <span className="font-semibold text-[#0F172A]">3.</span>{" "}
+                      Inspect Cypher Trap proofs, test What-If redlines, or
+                      request an optional AI advisory.
+                    </li>
+                  </ol>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              {searchError ? (
+                <div
+                  role="alert"
+                  aria-live="polite"
+                  className="border-b border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[13px] text-[#B91C1C] shrink-0"
+                >
+                  <span>Search error: {searchError}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery("");
+                      setSearchError(null);
+                    }}
+                    aria-label="Dismiss search error"
+                    className="p-1 rounded text-[#991B1B] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626]/40 smooth-interactive cursor-pointer"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : searchResult ? (
+                <div className="border-b border-[#BFDBFE] bg-white px-4 py-2.5 space-y-2 shrink-0">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-[13px] text-[#0F172A] tabular-nums">
+                      <span className="font-semibold text-[#1D4ED8]">
+                        Hybrid context search
+                      </span>{" "}
+                      · {searchResult.hits.length} match
+                      {searchResult.hits.length === 1 ? "" : "es"} + 1-hop
+                      neighbors ({searchResult.elapsedMs}ms)
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setCypherOpen(true)}
+                        className="text-[13px] font-medium px-2.5 py-1 rounded-md bg-[#0F172A] text-white hover:bg-[#1E293B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 smooth-interactive cursor-pointer"
+                      >
+                        Inspect vector Cypher
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery("")}
+                        aria-label="Clear search focus"
+                        className="p-1 rounded text-[#475569] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer"
+                      >
+                        <X className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                  {searchResult.hits.length > 0 ? (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1">
+                      {searchResult.hits.map((hit) => (
+                        <button
+                          key={hit.clauseId}
+                          type="button"
+                          onClick={() => {
+                            setSelectedClauseId(hit.clauseId);
+                            setMobilePane("inspector");
+                          }}
+                          className="text-[13px] text-left rounded hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
+                        >
+                          <span className="font-mono-code font-semibold text-[#1D4ED8] tabular-nums">
+                            {Math.round(hit.score * 100)}%
+                          </span>{" "}
+                          <span className="font-mono-code text-[#0F172A]">
+                            {hit.clauseId}
+                          </span>{" "}
+                          <span className="text-[#475569]">{hit.title}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[13px] text-[#475569]">
+                      No clauses matched above threshold. Try terms like
+                      liability, breach, arbitration, or indemnity.
+                    </p>
+                  )}
+                </div>
+              ) : activeTrap ? (
+                <div className="border-b border-[#DCE3EC] bg-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                  <div className="min-w-0 flex-1 basis-[220px]">
+                    <div className="flex items-baseline gap-2.5">
+                      <span
+                        className={`text-[13px] font-semibold shrink-0 ${
+                          activeTrap.severity === "CRITICAL"
+                            ? "text-[#B91C1C]"
+                            : activeTrap.severity === "HIGH"
+                              ? "text-[#B45309]"
+                              : "text-[#1D4ED8]"
+                        }`}
+                      >
+                        {activeTrap.severity === "CRITICAL"
+                          ? "Critical"
+                          : activeTrap.severity === "HIGH"
+                            ? "High"
+                            : "Medium"}
+                      </span>
+                      <span className="text-[14px] font-semibold text-[#0F172A] truncate">
+                        {activeTrap.title}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[13px] text-[#475569] leading-snug line-clamp-2">
+                      {activeTrap.summary}
+                    </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectorTab("advisory");
+                        setMobilePane("inspector");
+                      }}
+                      className="text-[13px] font-medium px-2.5 py-1 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer"
+                    >
+                      AI advisory
+                    </button>
                     <button
                       type="button"
                       onClick={() => setCypherOpen(true)}
                       className="text-[13px] font-medium px-2.5 py-1 rounded-md bg-[#0F172A] text-white hover:bg-[#1E293B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 smooth-interactive cursor-pointer"
                     >
-                      Inspect vector Cypher
+                      Inspect Cypher
                     </button>
                     <button
                       type="button"
-                      onClick={() => setSearchQuery("")}
-                      aria-label="Clear search focus"
-                      className="p-1 rounded text-[#475569] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
+                      onClick={() => setActiveTrapId(null)}
+                      aria-label="Clear trap focus"
+                      title="Clear focus"
+                      className="p-1 rounded text-[#475569] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer"
                     >
                       <X className="w-4 h-4" aria-hidden="true" />
                     </button>
                   </div>
                 </div>
-                {searchResult.hits.length > 0 ? (
-                  <div className="flex flex-wrap gap-x-4 gap-y-1">
-                    {searchResult.hits.map((hit) => (
-                      <button
-                        key={hit.clauseId}
-                        type="button"
-                        onClick={() => setSelectedClauseId(hit.clauseId)}
-                        className="text-[13px] text-left rounded hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
-                      >
-                        <span className="font-mono-code font-semibold text-[#1D4ED8]">
-                          {Math.round(hit.score * 100)}%
-                        </span>{" "}
-                        <span className="font-mono-code text-[#0F172A]">
-                          {hit.clauseId}
-                        </span>{" "}
-                        <span className="text-[#475569]">{hit.title}</span>
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-[13px] text-[#475569]">
-                    No clauses matched above threshold. Try terms like liability,
-                    breach, arbitration, or indemnity.
-                  </p>
-                )}
-              </div>
-            </div>
-          ) : activeTrap ? (
-            <div className="absolute top-3.5 left-4 right-4 z-10 pointer-events-none flex justify-center">
-              <div className="pointer-events-auto max-w-2xl w-full rounded-lg border border-[#DCE3EC] bg-white/95 backdrop-blur-sm shadow-sm px-4 py-3 flex items-start justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="flex items-baseline gap-2.5">
-                    <span
-                      className={`text-[13px] font-semibold ${
-                        activeTrap.severity === "CRITICAL"
-                          ? "text-[#DC2626]"
-                          : activeTrap.severity === "HIGH"
-                            ? "text-[#B45309]"
-                            : "text-[#1D4ED8]"
-                      }`}
-                    >
-                      {activeTrap.severity === "CRITICAL"
-                        ? "Critical"
-                        : activeTrap.severity === "HIGH"
-                          ? "High"
-                          : "Medium"}
-                    </span>
-                    <span className="text-[14px] font-semibold text-[#0F172A]">
-                      {activeTrap.title}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[13px] text-[#475569] leading-relaxed">
-                    {activeTrap.summary}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setCypherOpen(true)}
-                    className="text-[13px] font-medium px-2.5 py-1 rounded-md bg-[#0F172A] text-white hover:bg-[#1E293B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 smooth-interactive cursor-pointer"
-                  >
-                    Inspect Cypher
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTrapId(null)}
-                    aria-label="Clear trap focus"
-                    title="Clear focus"
-                    className="p-1 rounded text-[#475569] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            </div>
-          ) : null}
+              ) : null}
 
-          <ReactFlow
-            nodes={nodes}
-            edges={edges}
-            nodeTypes={NODE_TYPES}
-            onNodeClick={onNodeClick}
-            fitView
-            fitViewOptions={{ padding: 0.22 }}
-            minZoom={0.35}
-            maxZoom={1.5}
-          >
-            <Background color="#CBD5E1" gap={24} size={1} />
-            <Controls />
-            <MiniMap
-              pannable
-              zoomable
-              nodeColor={(n) =>
-                n.type === "tierHeader"
-                  ? "#CBD5E1"
-                  : n.type === "missingNode"
-                    ? "#DC2626"
-                    : n.type === "termNode"
-                      ? "#B45309"
-                      : "#0F172A"
-              }
-              nodeStrokeWidth={2}
-              maskColor="rgba(246, 248, 250, 0.72)"
-              className="!border !border-[#DCE3EC] !rounded-lg !bg-white"
-            />
-          </ReactFlow>
+              <div className="flex-1 min-h-0 relative">
+                <ReactFlow
+                  nodes={nodes}
+                  edges={edges}
+                  nodeTypes={NODE_TYPES}
+                  onNodeClick={onNodeClick}
+                  fitView
+                  fitViewOptions={{ padding: 0.22 }}
+                  minZoom={0.35}
+                  maxZoom={1.5}
+                >
+                  <Background color="#CBD5E1" gap={24} size={1} />
+                  <Controls />
+                  <MiniMap
+                    pannable
+                    zoomable
+                    nodeColor={(n) =>
+                      n.type === "tierHeader"
+                        ? "#CBD5E1"
+                        : n.type === "missingNode"
+                          ? "#DC2626"
+                          : n.type === "termNode"
+                            ? "#B45309"
+                            : "#0F172A"
+                    }
+                    nodeStrokeWidth={2}
+                    maskColor="rgba(246, 248, 250, 0.72)"
+                    className="!hidden sm:!block !border !border-[#DCE3EC] !rounded-lg !bg-white"
+                  />
+                </ReactFlow>
+              </div>
+            </>
+          )}
         </main>
 
-        {/* Right inspector: Clause text + What-If simulation */}
-        <aside className="w-[356px] border-l border-[#DCE3EC] bg-white flex flex-col min-h-0 shrink-0">
-          <div className="px-4 py-3 border-b border-[#DCE3EC] flex items-baseline justify-between">
-            <h2 className="text-[14px] font-semibold text-[#0F172A]">
-              Clause inspector
-            </h2>
-            {mutations.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setMutations([])}
-                className="text-[13px] font-medium text-[#DC2626] hover:underline cursor-pointer"
+        {/* Right inspector: Tabbed between deterministic Clause/Simulation Inspect & AI Advisory */}
+        {displayedBundle && (
+          <aside
+            id="pane-inspector"
+            aria-labelledby="pane-inspector-heading"
+            className={`${
+              mobilePane === "inspector" ? "flex" : "hidden"
+            } lg:flex w-full lg:w-[308px] xl:w-[356px] lg:border-l border-[#DCE3EC] bg-white flex-col min-h-0 shrink-0`}
+          >
+            <div className="px-4 py-3 border-b border-[#DCE3EC] flex items-baseline justify-between">
+              <h2
+                id="pane-inspector-heading"
+                className="text-[16px] font-semibold text-[#0F172A]"
               >
-                Reset {mutations.length} edit{mutations.length > 1 ? "s" : ""}
-              </button>
-            )}
-          </div>
-
-          <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-5">
-            {/* Conflict Comparison when active Trap spans 2+ clauses */}
-            {!searchResult && conflictClauses.length >= 2 && activeTrap && (
-              <div className="pb-4 border-b border-[#DCE3EC] space-y-2.5">
-                <div className="flex items-baseline justify-between gap-2">
-                  <h3 className="text-[13px] font-semibold text-[#0F172A]">
-                    Conflict comparison ({conflictClauses.length} clauses)
-                  </h3>
-                  <span className="text-[13px] text-[#475569]">
-                    Select to edit
-                  </span>
-                </div>
-                <div
-                  role="group"
-                  aria-label="Conflicting clauses"
-                  className="inline-flex w-full rounded-md border border-[#CBD5E1] bg-[#F6F8FA] p-0.5"
+                Clause inspector
+              </h2>
+              {mutations.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setMutations([])}
+                  className="text-[13px] font-medium text-[#B91C1C] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626]/40 rounded smooth-interactive cursor-pointer tabular-nums"
                 >
-                  {conflictClauses.map((c) => {
-                    const isCurrent = selectedClause?.id === c.id;
-                    return (
-                      <button
-                        key={c.id}
-                        type="button"
-                        aria-pressed={isCurrent}
-                        onClick={() => setSelectedClauseId(c.id)}
-                        className={`flex-1 py-1 px-2 text-[13px] font-mono-code font-medium rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer truncate ${
-                          isCurrent
-                            ? "bg-white text-[#1D4ED8] shadow-xs"
-                            : "text-[#475569] hover:text-[#0F172A]"
-                        }`}
-                      >
-                        {c.id}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="space-y-2">
-                  {conflictClauses.map((c) => {
-                    const doc = displayedBundle.documents.find(
-                      (d) => d.id === c.docId
-                    );
-                    const facts: string[] = [];
-                    if (c.capAmount != null) {
-                      facts.push(
-                        c.capAmount === 0
-                          ? "Uncapped ($0)"
-                          : `Cap $${c.capAmount.toLocaleString("en-US")}`
-                      );
-                    }
-                    if (c.noticeDays != null) facts.push(`${c.noticeDays}d notice`);
-                    if (c.governingLaw) facts.push(c.governingLaw);
-                    return (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => setSelectedClauseId(c.id)}
-                        className={`w-full text-left text-[13px] pl-2.5 py-0.5 border-l-2 rounded-r focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer ${
-                          selectedClause?.id === c.id
-                            ? "border-[#1D4ED8] bg-[#EFF3F8]/60"
-                            : "border-[#CBD5E1] hover:bg-[#F6F8FA]"
-                        }`}
-                      >
-                        <div className="flex items-baseline justify-between gap-2">
-                          <span className="font-mono-code font-semibold text-[#0F172A]">
-                            {c.id} (T{doc?.precedence ?? 1})
-                          </span>
-                          {facts.length > 0 && (
-                            <span className="font-medium text-[#DC2626] truncate">
-                              {facts.join(" · ")}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[#475569] line-clamp-2 leading-snug mt-0.5">
-                          {c.body}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {selectedClause ? (
-              <>
-                <div>
-                  <div className="flex items-baseline justify-between gap-2 text-[13px]">
-                    <span translate="no" className="font-mono-code font-semibold text-[#1D4ED8]">
-                      {selectedClause.id}
-                    </span>
-                    <span className="text-[#475569]">
-                      {formatTopicLabel(selectedClause.topic)}
-                    </span>
-                  </div>
-                  <h3 className="mt-1.5 text-[18px] font-semibold tracking-[-0.02em] leading-snug text-[#0F172A]">
-                    {selectedClause.title}
-                  </h3>
-                  <p
-                    className={`mt-3 text-[14px] leading-relaxed text-[#334155] whitespace-pre-line max-w-[65ch] ${
-                      isSelectedStruck ? "line-through opacity-50" : ""
-                    }`}
-                  >
-                    {selectedClause.body}
-                  </p>
-                </div>
-
-                {/* What-If simulation controls separated by clean hairline divider */}
-                <div className="pt-4 border-t border-[#DCE3EC] space-y-3">
-                  <div>
-                    <h4 className="text-[14px] font-semibold text-[#0F172A]">
-                      What-If redline simulation
-                    </h4>
-                    <p className="mt-1 text-[13px] text-[#475569] leading-relaxed">
-                      Test an edit in an isolated Relate clone to see which
-                      traps resolve or if a citation breaks.
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => toggleStrikeClause(selectedClause.id)}
-                    className={`w-full inline-flex items-center justify-center gap-2 text-[13px] font-semibold px-3.5 py-2 rounded-md border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer ${
-                      isSelectedStruck
-                        ? "bg-[#F0FDF4] border-[#86EFAC] text-[#15803D] hover:bg-[#DCFCE7]"
-                        : "bg-[#FEF2F2] border-[#FECACA] text-[#DC2626] hover:bg-[#FEE2E2]"
-                    }`}
-                  >
-                    {isSelectedStruck ? (
-                      <>
-                        <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                        Restore clause {selectedClause.id}
-                      </>
-                    ) : (
-                      <>
-                        <Trash2 className="w-4 h-4" aria-hidden="true" />
-                        Strike clause {selectedClause.id}
-                      </>
-                    )}
-                  </button>
-
-                  {baseBundle.amendments
-                    .filter(
-                      (a) =>
-                        a.fromClauseId === selectedClause.id &&
-                        a.targetType === "DefinedTerm"
-                    )
-                    .map((a) => {
-                      const term = baseBundle.definedTerms.find(
-                        (t) => t.id === a.targetId
-                      );
-                      const reverted = mutations.some(
-                        (m) => m.type === "revert_term" && m.termId === a.targetId
-                      );
-                      return (
-                        <button
-                          key={a.targetId}
-                          type="button"
-                          onClick={() => toggleRevertTerm(a.targetId)}
-                          className="w-full text-[13px] font-medium px-3.5 py-2 rounded-md border border-[#CBD5E1] bg-[#F6F8FA] text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer"
-                        >
-                          {reverted
-                            ? `Re-apply amendment to “${term?.name}”`
-                            : `Revert “${term?.name}” to base definition`}
-                        </button>
-                      );
-                    })}
-
-                  {!isSelectedStruck &&
-                    (selectedClause.capAmount != null ||
-                      selectedClause.noticeDays != null) && (
-                      <div className="pt-2 space-y-3">
-                        {selectedClause.capAmount != null && (
-                          <label className="block">
-                            <span className="text-[13px] font-medium text-[#475569]">
-                              Liability cap (USD, 0 for uncapped)
-                            </span>
-                            <input
-                              name="capAmount"
-                              type="number"
-                              inputMode="numeric"
-                              autoComplete="off"
-                              spellCheck={false}
-                              step={10000}
-                              min={0}
-                              value={selectedClause.capAmount}
-                              onChange={(e) => {
-                                if (e.target.value === "") return;
-                                const val = Number(e.target.value);
-                                if (!Number.isNaN(val) && val >= 0) {
-                                  applyParamOverride(selectedClause.id, {
-                                    capAmount: val,
-                                  });
-                                }
-                              }}
-                              className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 font-mono-code text-[13px] text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:border-[#1D4ED8]"
-                            />
-                          </label>
-                        )}
-                        {selectedClause.noticeDays != null && (
-                          <label className="block">
-                            <span className="text-[13px] font-medium text-[#475569]">
-                              Notice period (days)
-                            </span>
-                            <input
-                              name="noticeDays"
-                              type="number"
-                              inputMode="numeric"
-                              autoComplete="off"
-                              spellCheck={false}
-                              min={1}
-                              max={365}
-                              value={selectedClause.noticeDays}
-                              onChange={(e) => {
-                                if (e.target.value === "") return;
-                                const val = Number(e.target.value);
-                                if (!Number.isNaN(val) && val >= 1) {
-                                  applyParamOverride(selectedClause.id, {
-                                    noticeDays: val,
-                                  });
-                                }
-                              }}
-                              className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 font-mono-code text-[13px] text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:border-[#1D4ED8]"
-                            />
-                          </label>
-                        )}
-                      </div>
-                    )}
-                </div>
-
-                {mutations.length > 0 && (
-                  <div className="pt-4 border-t border-[#DCE3EC] space-y-2">
-                    <h4 className="text-[13px] font-semibold text-[#0F172A]">
-                      Active redlines
-                    </h4>
-                    <ul className="space-y-1.5">
-                      {mutations.map((m, idx) => (
-                        <li
-                          key={idx}
-                          className="font-mono-code text-[13px] text-[#334155]"
-                        >
-                          {m.type === "strike_clause"
-                            ? `Strike ${m.clauseId}`
-                            : m.type === "revert_term"
-                              ? `Revert ${m.termId}`
-                              : `Override ${m.clauseId} (${[
-                                  m.capAmount !== undefined
-                                    ? `cap=$${m.capAmount}`
-                                    : null,
-                                  m.noticeDays !== undefined
-                                    ? `notice=${m.noticeDays}d`
-                                    : null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(", ")})`}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="py-12 text-center space-y-2">
-                <FileText className="w-7 h-7 mx-auto text-[#94A3B8]" />
-                <div className="text-[14px] font-semibold text-[#0F172A]">
-                  Select a trap or clause
-                </div>
-                <p className="text-[13px] text-[#475569] leading-relaxed">
-                  Click any node in the graph to read its contract text and test
-                  redline simulations.
-                </p>
-              </div>
-            )}
+                  Reset {mutations.length} edit{mutations.length > 1 ? "s" : ""}
+                </button>
+              )}
+            </div>
 
             {!searchResult && activeTrap && currentAdvisoryKey && (
-              <div className="pt-4 border-t border-[#DCE3EC] space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <h4 className="text-[13px] font-semibold text-[#0F172A] flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-[#1D4ED8]" aria-hidden="true" />
-                    AI Advisory (Optional)
-                  </h4>
+              <div className="px-4 py-2 border-b border-[#DCE3EC] bg-[#F6F8FA] shrink-0">
+                <div
+                  role="tablist"
+                  aria-label="Trap inspection views"
+                  className="inline-flex w-full rounded-md border border-[#CBD5E1] bg-white p-0.5"
+                >
+                  <button
+                    ref={inspectTabRef}
+                    id="tab-inspect"
+                    type="button"
+                    role="tab"
+                    aria-selected={inspectorTab === "inspect"}
+                    aria-controls="panel-inspect"
+                    tabIndex={inspectorTab === "inspect" ? 0 : -1}
+                    onClick={() => setInspectorTab("inspect")}
+                    onKeyDown={handleTabKeyDown}
+                    className={`flex-1 py-1.5 px-3 text-[13px] font-medium rounded transition-[color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer ${
+                      inspectorTab === "inspect"
+                        ? "bg-[#0F172A] text-white"
+                        : "text-[#475569] hover:text-[#0F172A]"
+                    }`}
+                  >
+                    Inspect
+                  </button>
+                  <button
+                    ref={advisoryTabRef}
+                    id="tab-advisory"
+                    type="button"
+                    role="tab"
+                    aria-selected={inspectorTab === "advisory"}
+                    aria-controls="panel-advisory"
+                    tabIndex={inspectorTab === "advisory" ? 0 : -1}
+                    onClick={() => setInspectorTab("advisory")}
+                    onKeyDown={handleTabKeyDown}
+                    className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-3 text-[13px] font-medium rounded transition-[color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer ${
+                      inspectorTab === "advisory"
+                        ? "bg-[#1D4ED8] text-white"
+                        : "text-[#475569] hover:text-[#0F172A]"
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                    AI advisory
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-5">
+              {!searchResult && activeTrap && currentAdvisoryKey && (
+              <div
+                id="panel-advisory"
+                role="tabpanel"
+                aria-labelledby="tab-advisory"
+                tabIndex={inspectorTab === "advisory" ? 0 : -1}
+                hidden={inspectorTab !== "advisory"}
+                className="space-y-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded"
+              >
+                <div className="flex items-baseline justify-between gap-2 pb-3 border-b border-[#DCE3EC]">
+                  <div>
+                    <h3 className="text-[14px] font-semibold text-[#0F172A]">
+                      {activeTrap.title}
+                    </h3>
+                    <p className="mt-0.5 text-[13px] text-[#475569]">
+                      Grounded draft derived strictly from graph-proven Clauses.
+                    </p>
+                  </div>
                   <button
                     type="button"
                     onClick={() => setAiSettingsOpen(true)}
-                    className="text-[12px] font-medium text-[#1D4ED8] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded cursor-pointer"
+                    className="text-[13px] font-medium text-[#1D4ED8] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded cursor-pointer shrink-0"
                   >
                     {isAiAdvisoryReady(aiSettings) ? "Settings" : "Configure"}
                   </button>
                 </div>
 
                 {!isAiAdvisoryReady(aiSettings) ? (
-                  <div className="rounded-lg border border-[#DCE3EC] bg-[#F6F8FA] p-3 space-y-2">
-                    <p className="text-[12px] text-[#475569] leading-relaxed">
-                      Draft plain-English impact and redline wording using Local
-                      Ollama or your own API key. Traps remain 100% deterministic.
+                  <div className="space-y-3">
+                    <p className="text-[14px] text-[#475569] leading-relaxed max-w-[60ch]">
+                      Connect Local Ollama for offline drafting or enter your
+                      own HTTPS API key to summarize this Trap’s impact and
+                      propose redline wording.
                     </p>
                     <button
                       type="button"
                       onClick={() => setAiSettingsOpen(true)}
-                      className="w-full text-[13px] font-medium px-3 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
+                      className="w-full inline-flex items-center justify-center gap-2 text-[13px] font-semibold px-3.5 py-2 rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 smooth-interactive cursor-pointer"
                     >
-                      Configure Local Ollama or BYOK
+                      <Sparkles className="w-4 h-4" aria-hidden="true" />
+                      Configure AI provider
                     </button>
                   </div>
                 ) : (
                   (() => {
                     const advisory = advisoryCache[currentAdvisoryKey];
-                    const isGenerating = advisoryLoadingKey === currentAdvisoryKey;
+                    const isGenerating =
+                      advisoryLoadingKey === currentAdvisoryKey;
                     const groundedIds = getGroundedClauseIds(
                       activeTrap,
                       displayedBundle
                     );
                     const isLocal = isLocalProviderUrl(aiSettings.baseUrl);
-                    const host = getProviderHostname(aiSettings.baseUrl) ?? "provider";
+                    const host =
+                      getProviderHostname(aiSettings.baseUrl) ?? "provider";
 
                     return (
-                      <div className="space-y-2.5">
-                        <div className="text-[12px] text-[#475569]">
-                          {isLocal ? (
-                            <span>
-                              Local ({host}) · {aiSettings.model}
-                            </span>
-                          ) : (
-                            <span className="text-[#92400E]">
-                              External (HTTPS) · {host} · {groundedIds.length} clause
-                              {groundedIds.length === 1 ? "" : "s"} only
-                            </span>
-                          )}
+                      <div className="space-y-4">
+                        <div className="space-y-0.5 text-[13px] tabular-nums">
+                          <div
+                            className="font-mono-code font-medium text-[#0F172A] truncate"
+                            title={aiSettings.model}
+                          >
+                            {aiSettings.model}
+                          </div>
+                          <div
+                            className={
+                              isLocal
+                                ? "text-[#15803D]"
+                                : "text-[#92400E] break-words"
+                            }
+                            title={
+                              isLocal
+                                ? `Running locally on ${host} (${groundedIds.join(", ")})`
+                                : `Sends only ${groundedIds.join(", ")} to ${host}`
+                            }
+                          >
+                            {isLocal
+                              ? `Local only on ${host}`
+                              : `Sends ${groundedIds.length} clause${
+                                  groundedIds.length === 1 ? "" : "s"
+                                } to ${host}`}
+                          </div>
                         </div>
 
                         {isGenerating ? (
-                          <div className="flex items-center gap-2">
-                            <div className="flex-1 text-[13px] text-[#1D4ED8] font-medium">
+                          <div className="flex items-center justify-between gap-3 py-1">
+                            <span className="text-[13px] font-medium text-[#1D4ED8]">
                               Generating grounded advisory…
-                            </div>
+                            </span>
                             <button
                               type="button"
                               onClick={() => advisoryAbortRef.current?.abort()}
-                              className="text-[12px] font-medium px-2.5 py-1 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F6F8FA] cursor-pointer"
+                              className="text-[13px] font-medium px-3 py-1 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F6F8FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
                             >
                               Cancel
                             </button>
@@ -1846,88 +1924,103 @@ export function App() {
                           <button
                             type="button"
                             onClick={() => void handleGenerateAdvisory()}
-                            className="w-full inline-flex items-center justify-center gap-1.5 text-[13px] font-semibold px-3 py-1.5 rounded-md border border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8] hover:bg-[#DBEAFE] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer"
+                            className="w-full inline-flex items-center justify-center gap-2 text-[13px] font-semibold px-3.5 py-2 rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 smooth-interactive cursor-pointer"
                           >
-                            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-                            {advisory ? "Regenerate AI Advisory" : "Generate AI Advisory"}
+                            <Sparkles className="w-4 h-4" aria-hidden="true" />
+                            {advisory
+                              ? "Regenerate AI advisory"
+                              : "Generate AI advisory"}
                           </button>
                         )}
 
                         {advisoryError && (
                           <div
                             role="alert"
-                            className="rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[12px] text-[#DC2626]"
+                            aria-live="polite"
+                            className="border-l-2 border-[#DC2626] bg-[#FEF2F2] pl-3 pr-2 py-2 text-[13px] text-[#B91C1C]"
                           >
                             {advisoryError}
                           </div>
                         )}
 
                         {advisory && (
-                          <div className="rounded-lg border border-[#BFDBFE] bg-[#F8FAFC] p-3 space-y-2.5 text-[13px]">
-                            <div className="text-[11px] font-medium text-[#475569]">
-                              AI Advisory · Grounded in{" "}
+                          <div className="space-y-4 pt-2 border-t border-[#DCE3EC]">
+                            <div className="text-[13px] text-[#475569]">
+                              Grounded in{" "}
                               <span className="font-mono-code text-[#0F172A]">
-                                {advisory.groundedClauseIds.join(", ") || activeTrap.id}
+                                {advisory.groundedClauseIds.join(", ") ||
+                                  activeTrap.id}
                               </span>{" "}
                               · Not legal advice
                             </div>
 
-                            <div>
-                              <div className="text-[12px] font-semibold text-[#0F172A]">
+                            <div className="space-y-1">
+                              <h4 className="text-[13px] font-semibold text-[#0F172A]">
                                 Plain-English risk
-                              </div>
-                              <p className="mt-0.5 text-[13px] text-[#334155] leading-relaxed">
+                              </h4>
+                              <p className="text-[14px] text-[#334155] leading-relaxed">
                                 {advisory.plainEnglishRisk}
                               </p>
                             </div>
 
-                            <div>
-                              <div className="text-[12px] font-semibold text-[#0F172A]">
+                            <div className="pt-3 border-t border-[#EFF3F8] space-y-1">
+                              <h4 className="text-[13px] font-semibold text-[#0F172A]">
                                 Negotiation talking point
-                              </div>
-                              <p className="mt-0.5 text-[13px] text-[#334155] leading-relaxed">
+                              </h4>
+                              <p className="text-[14px] text-[#334155] leading-relaxed">
                                 {advisory.negotiationTalkingPoint}
                               </p>
                             </div>
 
-                            <div>
+                            <div className="pt-3 border-t border-[#EFF3F8] space-y-2">
                               <div className="flex items-center justify-between gap-2">
-                                <span className="text-[12px] font-semibold text-[#0F172A]">
+                                <h4 className="text-[13px] font-semibold text-[#0F172A]">
                                   Suggested redline wording
-                                </span>
+                                </h4>
                                 <button
                                   type="button"
                                   onClick={() => {
                                     const keySnapshot = currentAdvisoryKey;
-                                    void copyText(advisory.suggestedRedline).then(() => {
+                                    void copyText(
+                                      advisory.suggestedRedline
+                                    ).then(() => {
                                       setCopiedRedlineKey(keySnapshot);
                                       if (redlineCopyTimerRef.current !== null) {
-                                        window.clearTimeout(redlineCopyTimerRef.current);
-                                      }
-                                      redlineCopyTimerRef.current = window.setTimeout(() => {
-                                        redlineCopyTimerRef.current = null;
-                                        setCopiedRedlineKey((curr) =>
-                                          curr === keySnapshot ? null : curr
+                                        window.clearTimeout(
+                                          redlineCopyTimerRef.current
                                         );
-                                      }, 1800);
+                                      }
+                                      redlineCopyTimerRef.current =
+                                        window.setTimeout(() => {
+                                          redlineCopyTimerRef.current = null;
+                                          setCopiedRedlineKey((curr) =>
+                                            curr === keySnapshot ? null : curr
+                                          );
+                                        }, 1800);
                                     });
                                   }}
-                                  className="inline-flex items-center gap-1 text-[12px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                                  className="inline-flex items-center gap-1 text-[13px] font-medium text-[#1D4ED8] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded cursor-pointer"
                                 >
                                   {copiedRedlineKey === currentAdvisoryKey ? (
                                     <>
-                                      <Check className="w-3 h-3" aria-hidden="true" />
+                                      <Check
+                                        className="w-3.5 h-3.5"
+                                        aria-hidden="true"
+                                      />
                                       Copied
                                     </>
                                   ) : (
                                     <>
-                                      <Copy className="w-3 h-3" aria-hidden="true" />
+                                      <Copy
+                                        className="w-3.5 h-3.5"
+                                        aria-hidden="true"
+                                      />
                                       Copy
                                     </>
                                   )}
                                 </button>
                               </div>
-                              <p className="mt-1 rounded border border-[#DCE3EC] bg-white p-2 font-mono-code text-[12px] text-[#0F172A] whitespace-pre-line">
+                              <p className="rounded-md bg-[#F6F8FA] p-3 font-mono-code text-[13px] text-[#0F172A] whitespace-pre-line leading-relaxed">
                                 {advisory.suggestedRedline}
                               </p>
                             </div>
@@ -1938,22 +2031,356 @@ export function App() {
                   })()
                 )}
               </div>
-            )}
+              )}
+
+              <div
+                id="panel-inspect"
+                role={
+                  !searchResult && activeTrap && currentAdvisoryKey
+                    ? "tabpanel"
+                    : undefined
+                }
+                aria-labelledby={
+                  !searchResult && activeTrap && currentAdvisoryKey
+                    ? "tab-inspect"
+                    : undefined
+                }
+                tabIndex={
+                  !searchResult && activeTrap && currentAdvisoryKey
+                    ? inspectorTab === "inspect"
+                      ? 0
+                      : -1
+                    : undefined
+                }
+                hidden={Boolean(
+                  !searchResult &&
+                    activeTrap &&
+                    currentAdvisoryKey &&
+                    inspectorTab !== "inspect"
+                )}
+                className="space-y-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded"
+              >
+                {/* Conflict Comparison when active Trap spans 2+ clauses */}
+                {!searchResult && conflictClauses.length >= 2 && activeTrap && (
+                  <div className="pb-4 border-b border-[#DCE3EC] space-y-2.5">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <h3 className="text-[13px] font-semibold text-[#0F172A] tabular-nums">
+                        Conflict comparison ({conflictClauses.length} clauses)
+                      </h3>
+                      <span className="text-[13px] text-[#475569]">
+                        Select to edit
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Conflicting clauses"
+                      className="inline-flex w-full rounded-md border border-[#CBD5E1] bg-[#F6F8FA] p-0.5"
+                    >
+                      {conflictClauses.map((c) => {
+                        const isCurrent = selectedClause?.id === c.id;
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            aria-pressed={isCurrent}
+                            onClick={() => setSelectedClauseId(c.id)}
+                            className={`flex-1 py-1 px-2 text-[13px] font-mono-code font-medium rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer truncate ${
+                              isCurrent
+                                ? "bg-white text-[#1D4ED8] shadow-xs"
+                                : "text-[#475569] hover:text-[#0F172A]"
+                            }`}
+                          >
+                            {c.id}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="space-y-2">
+                      {conflictClauses.map((c) => {
+                        const doc = displayedBundle.documents.find(
+                          (d) => d.id === c.docId
+                        );
+                        const facts: string[] = [];
+                        if (c.capAmount != null) {
+                          facts.push(
+                            c.capAmount === 0
+                              ? "Uncapped ($0)"
+                              : `Cap $${c.capAmount.toLocaleString("en-US")}`
+                          );
+                        }
+                        if (c.noticeDays != null)
+                          facts.push(`${c.noticeDays}d notice`);
+                        if (c.governingLaw) facts.push(c.governingLaw);
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => setSelectedClauseId(c.id)}
+                            className={`w-full text-left text-[13px] pl-2.5 py-1 border-l-2 rounded-r focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer ${
+                              selectedClause?.id === c.id
+                                ? "border-[#1D4ED8] bg-[#EFF3F8]/60"
+                                : "border-[#CBD5E1] hover:bg-[#F6F8FA]"
+                            }`}
+                          >
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="font-mono-code font-semibold text-[#0F172A] tabular-nums">
+                                {c.id} (T{doc?.precedence ?? 1})
+                              </span>
+                              {facts.length > 0 && (
+                                <span className="font-medium text-[#B91C1C] truncate tabular-nums">
+                                  {facts.join(" · ")}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[#475569] line-clamp-2 leading-snug mt-0.5">
+                              {c.body}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {selectedClause ? (
+                  <>
+                    <div>
+                      <div className="flex items-baseline justify-between gap-2 text-[13px]">
+                        <span
+                          translate="no"
+                          className="font-mono-code font-semibold text-[#1D4ED8]"
+                        >
+                          {selectedClause.id}
+                        </span>
+                        <span className="text-[#475569]">
+                          {formatTopicLabel(selectedClause.topic)}
+                        </span>
+                      </div>
+                      <h3 className="mt-1.5 text-[16px] font-semibold tracking-[-0.02em] leading-snug text-[#0F172A] text-balance">
+                        {selectedClause.title}
+                      </h3>
+                      <p
+                        className={`mt-2.5 text-[14px] leading-relaxed text-[#334155] whitespace-pre-line max-w-[65ch] ${
+                          isSelectedStruck ? "line-through opacity-50" : ""
+                        }`}
+                      >
+                        {selectedClause.body}
+                      </p>
+                    </div>
+
+                    {/* What-If simulation controls separated by clean hairline divider */}
+                    <div className="pt-4 border-t border-[#DCE3EC] space-y-3">
+                      <div>
+                        <h4 className="text-[14px] font-semibold text-[#0F172A]">
+                          What-If redline simulation
+                        </h4>
+                        <p className="mt-1 text-[13px] text-[#475569] leading-relaxed">
+                          Test an edit in an isolated Relate clone to see which
+                          traps resolve or if a citation breaks.
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => toggleStrikeClause(selectedClause.id)}
+                        className={`w-full inline-flex items-center justify-center gap-2 text-[13px] font-semibold px-3.5 py-2 rounded-md border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer ${
+                          isSelectedStruck
+                            ? "bg-[#F0FDF4] border-[#86EFAC] text-[#15803D] hover:bg-[#DCFCE7]"
+                            : "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C] hover:bg-[#FEE2E2]"
+                        }`}
+                      >
+                        {isSelectedStruck ? (
+                          <>
+                            <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                            Restore clause {selectedClause.id}
+                          </>
+                        ) : (
+                          <>
+                            <Trash2 className="w-4 h-4" aria-hidden="true" />
+                            Strike clause {selectedClause.id}
+                          </>
+                        )}
+                      </button>
+
+                      {baseBundle?.amendments
+                        .filter(
+                          (a) =>
+                            a.fromClauseId === selectedClause.id &&
+                            a.targetType === "DefinedTerm"
+                        )
+                        .map((a) => {
+                          const term = baseBundle.definedTerms.find(
+                            (t) => t.id === a.targetId
+                          );
+                          const reverted = mutations.some(
+                            (m) =>
+                              m.type === "revert_term" && m.termId === a.targetId
+                          );
+                          return (
+                            <button
+                              key={a.targetId}
+                              type="button"
+                              onClick={() => toggleRevertTerm(a.targetId)}
+                              className="w-full text-[13px] font-medium px-3.5 py-2 rounded-md border border-[#CBD5E1] bg-[#F6F8FA] text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer"
+                            >
+                              {reverted
+                                ? `Re-apply amendment to “${term?.name}”`
+                                : `Revert “${term?.name}” to base definition`}
+                            </button>
+                          );
+                        })}
+
+                      {!isSelectedStruck &&
+                        (selectedClause.capAmount != null ||
+                          selectedClause.noticeDays != null) && (
+                          <div className="pt-2 space-y-3">
+                            {selectedClause.capAmount != null && (
+                              <label className="block">
+                                <span className="text-[13px] font-medium text-[#475569]">
+                                  Liability cap (USD, 0 for uncapped)
+                                </span>
+                                <input
+                                  name="capAmount"
+                                  type="number"
+                                  inputMode="numeric"
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  step={10000}
+                                  min={0}
+                                  value={capDraft}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    setCapDraft(raw);
+                                    if (raw.trim() === "") return;
+                                    const val = Number(raw);
+                                    if (Number.isFinite(val) && val >= 0) {
+                                      applyParamOverride(selectedClause.id, {
+                                        capAmount: val,
+                                      });
+                                    }
+                                  }}
+                                  onBlur={() => {
+                                    if (
+                                      capDraft.trim() === "" &&
+                                      selectedClause.capAmount != null
+                                    ) {
+                                      setCapDraft(String(selectedClause.capAmount));
+                                    }
+                                  }}
+                                  className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 font-mono-code text-[13px] text-[#0F172A] tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:border-[#1D4ED8]"
+                                />
+                              </label>
+                            )}
+                            {selectedClause.noticeDays != null && (
+                              <label className="block">
+                                <span className="text-[13px] font-medium text-[#475569]">
+                                  Notice period (days)
+                                </span>
+                                <input
+                                  name="noticeDays"
+                                  type="number"
+                                  inputMode="numeric"
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  min={1}
+                                  max={365}
+                                  value={noticeDraft}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    setNoticeDraft(raw);
+                                    if (raw.trim() === "") return;
+                                    const val = Number(raw);
+                                    if (Number.isFinite(val) && val >= 1) {
+                                      applyParamOverride(selectedClause.id, {
+                                        noticeDays: val,
+                                      });
+                                    }
+                                  }}
+                                  onBlur={() => {
+                                    if (
+                                      noticeDraft.trim() === "" &&
+                                      selectedClause.noticeDays != null
+                                    ) {
+                                      setNoticeDraft(String(selectedClause.noticeDays));
+                                    }
+                                  }}
+                                  className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 font-mono-code text-[13px] text-[#0F172A] tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:border-[#1D4ED8]"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        )}
+                    </div>
+
+                    {mutations.length > 0 && (
+                      <div className="pt-4 border-t border-[#DCE3EC] space-y-2">
+                        <h4 className="text-[13px] font-semibold text-[#0F172A]">
+                          Active redlines
+                        </h4>
+                        <ul className="space-y-1.5">
+                          {mutations.map((m, idx) => (
+                            <li
+                              key={idx}
+                              className="font-mono-code text-[13px] text-[#334155]"
+                            >
+                              {m.type === "strike_clause"
+                                ? `Strike ${m.clauseId}`
+                                : m.type === "revert_term"
+                                  ? `Revert ${m.termId}`
+                                  : `Override ${m.clauseId} (${[
+                                      m.capAmount !== undefined
+                                        ? `cap=$${m.capAmount}`
+                                        : null,
+                                      m.noticeDays !== undefined
+                                        ? `notice=${m.noticeDays}d`
+                                        : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(", ")})`}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="py-12 text-center space-y-2">
+                    <FileText className="w-7 h-7 mx-auto text-[#94A3B8]" aria-hidden="true" />
+                    <div className="text-[14px] font-semibold text-[#0F172A]">
+                      Select a trap or clause
+                    </div>
+                    <p className="text-[13px] text-[#475569] leading-relaxed">
+                      Click any node in the graph to read its contract text and
+                      test redline simulations.
+                    </p>
+                  </div>
+                )}
+              </div>
           </div>
-        </aside>
+          </aside>
+        )}
       </div>
 
       {/* Bottom Relate Cypher Console */}
-      <CypherDrawer
-        engine={activeEngineState?.engine ?? null}
-        activeQuery={searchResult?.cypherQuery || activeTrap?.cypherQuery || ""}
-        open={cypherOpen}
-        onToggle={() => setCypherOpen((v) => !v)}
+      {displayedBundle && (
+        <CypherDrawer
+          engine={activeEngineState?.engine ?? null}
+          activeQuery={searchResult?.cypherQuery || activeTrap?.cypherQuery || ""}
+          open={cypherOpen}
+          onToggle={() => setCypherOpen((v) => !v)}
+        />
+      )}
+
+      <SamplePacksModal
+        open={samplesModalOpen}
+        fallbackFocusTarget={() => samplesButtonRef.current ?? fileInputRef.current}
+        onClose={() => setSamplesModalOpen(false)}
       />
 
       <AiSettingsModal
         open={aiSettingsOpen}
         settings={aiSettings}
+        fallbackFocusTarget={() => advisoryTabRef.current ?? inspectTabRef.current}
         onSave={handleSaveAiSettings}
         onClose={() => setAiSettingsOpen(false)}
       />
@@ -1972,32 +2399,28 @@ function TrapRow({
   statusTag?: string;
   onClick: () => void;
 }) {
-  const severityColor =
+  const accentText =
     trap.severity === "CRITICAL"
-      ? "text-[#DC2626]"
+      ? "text-[#B91C1C]"
       : trap.severity === "HIGH"
         ? "text-[#B45309]"
         : "text-[#1D4ED8]";
-
-  const leftBar =
-    trap.severity === "CRITICAL"
-      ? "border-l-[#DC2626]"
-      : trap.severity === "HIGH"
-        ? "border-l-[#B45309]"
-        : "border-l-[#1D4ED8]";
 
   return (
     <button
       type="button"
       onClick={onClick}
-      className={`w-full text-left px-4 py-3 border-l-[3px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer ${
+      className={`w-full text-left px-4 py-3.5 border-l-3 transition-[color,background-color,border-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1D4ED8]/40 cursor-pointer ${
         active
-          ? `${leftBar} bg-[#EFF3F8]`
-          : "border-l-transparent bg-white hover:bg-[#F6F8FA]"
+          ? "bg-[#EFF3F8] border-l-[#1D4ED8]"
+          : "bg-white border-l-transparent hover:bg-[#F6F8FA]"
       }`}
     >
       <div className="flex items-baseline justify-between gap-2 text-[13px]">
-        <span className={`font-semibold ${severityColor}`}>
+        <span className={`font-semibold ${accentText}`}>
+          {formatCategoryLabel(trap.category)}
+        </span>
+        <span className="text-[#475569] shrink-0">
           {statusTag ??
             (trap.severity === "CRITICAL"
               ? "Critical"
@@ -2005,14 +2428,11 @@ function TrapRow({
                 ? "High"
                 : "Medium")}
         </span>
-        <span className="text-[#475569] truncate">
-          {formatCategoryLabel(trap.category)}
-        </span>
       </div>
       <div className="mt-1 text-[14px] font-semibold text-[#0F172A] leading-snug">
         {trap.title}
       </div>
-      <p className="mt-1 text-[13px] text-[#475569] line-clamp-2 leading-relaxed">
+      <p className="mt-1 text-[13px] text-[#475569] line-clamp-2 leading-snug">
         {trap.summary}
       </p>
     </button>

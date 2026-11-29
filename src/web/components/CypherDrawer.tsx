@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Play, Terminal } from "lucide-react";
 import type { RelateEngine } from "../../core/relateEngine.ts";
 import { TRAP_QUERIES } from "../../core/traps.ts";
+import { CustomSelect } from "./CustomSelect.tsx";
 
 interface CypherDrawerProps {
   engine: RelateEngine | null;
@@ -23,6 +24,11 @@ const PRESETS = [
 
 export function CypherDrawer({ engine, activeQuery, open, onToggle }: CypherDrawerProps) {
   const [query, setQuery] = useState(activeQuery || PRESETS[0].query);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const lastSyncedActiveQueryRef = useRef<string | null>(activeQuery);
+  const justRanTimerRef = useRef<number | null>(null);
+
   const [outputText, setOutputText] = useState<string>("");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
@@ -31,25 +37,29 @@ export function CypherDrawer({ engine, activeQuery, open, onToggle }: CypherDraw
   const [justRan, setJustRan] = useState(false);
 
   useEffect(() => {
-    if (activeQuery) {
-      setQuery(activeQuery);
-      if (open && engine) {
-        runQuery(activeQuery);
+    return () => {
+      if (justRanTimerRef.current !== null) {
+        window.clearTimeout(justRanTimerRef.current);
       }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeQuery]);
+    };
+  }, []);
 
   const runQuery = (qToRun?: string) => {
     if (!engine) return;
-    const cypher = qToRun ?? query;
+    const cypher = qToRun ?? queryRef.current;
     const t0 = performance.now();
     try {
       const { envelope, rendered } = engine.executeAndRender(cypher);
       setElapsedMs(Math.round((performance.now() - t0) * 10) / 10);
       setRunCount((c) => c + 1);
       setJustRan(true);
-      setTimeout(() => setJustRan(false), 500);
+      if (justRanTimerRef.current !== null) {
+        window.clearTimeout(justRanTimerRef.current);
+      }
+      justRanTimerRef.current = window.setTimeout(() => {
+        justRanTimerRef.current = null;
+        setJustRan(false);
+      }, 500);
 
       if (envelope.error) {
         setErrorText(envelope.error);
@@ -75,11 +85,18 @@ export function CypherDrawer({ engine, activeQuery, open, onToggle }: CypherDraw
   };
 
   useEffect(() => {
+    let targetQuery = queryRef.current;
+    if (activeQuery !== lastSyncedActiveQueryRef.current) {
+      lastSyncedActiveQueryRef.current = activeQuery;
+      targetQuery = activeQuery || PRESETS[0].query;
+      queryRef.current = targetQuery;
+      setQuery(targetQuery);
+    }
     if (open && engine) {
-      runQuery(query);
+      runQuery(targetQuery);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, engine]);
+  }, [open, engine, activeQuery]);
 
   return (
     <div className="border-t border-[#1E293B] bg-[#0F172A] text-[#E2E8F0] shrink-0">
@@ -109,31 +126,28 @@ export function CypherDrawer({ engine, activeQuery, open, onToggle }: CypherDraw
       </button>
 
       {open && (
-        <div className="px-5 pb-4 pt-1 grid grid-cols-1 lg:grid-cols-2 gap-4 h-[230px]">
-          <div className="flex flex-col gap-2 min-h-0">
-            <div className="flex items-center justify-between gap-2">
-              <select
+        <div className="px-4 sm:px-5 pb-4 pt-1 grid grid-cols-1 grid-rows-2 lg:grid-rows-1 lg:grid-cols-2 gap-3 lg:gap-4 h-[300px] lg:h-[230px] overflow-hidden">
+          <div className="flex flex-col gap-2 min-w-0 min-h-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CustomSelect
                 name="cypherPreset"
-                aria-label="Choose preset Cypher query"
-                onChange={(e) => {
-                  const found = PRESETS.find((p) => p.label === e.target.value);
+                ariaLabel="Choose preset Cypher query"
+                value={PRESETS.find((p) => p.query === query)?.label ?? ""}
+                placeholder="Load preset query…"
+                options={PRESETS.map((p) => ({ value: p.label, label: p.label }))}
+                onChange={(label) => {
+                  const found = PRESETS.find((p) => p.label === label);
                   if (found) {
+                    queryRef.current = found.query;
                     setQuery(found.query);
                     runQuery(found.query);
                   }
                 }}
-                defaultValue=""
-                className="text-[13px] bg-[#1E293B] border border-[#334155] rounded-md px-2.5 py-1 text-[#F8FAFC] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60A5FA]"
-              >
-                <option value="" disabled>
-                  Load preset query…
-                </option>
-                {PRESETS.map((p) => (
-                  <option key={p.label} value={p.label}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
+                placement="top"
+                tone="dark"
+                buttonClassName="px-2.5 py-1 min-w-[170px] sm:min-w-[200px]"
+                menuClassName="min-w-[260px]"
+              />
               <button
                 type="button"
                 onClick={() => runQuery()}
@@ -160,7 +174,7 @@ export function CypherDrawer({ engine, activeQuery, open, onToggle }: CypherDraw
             />
           </div>
 
-          <div className="flex flex-col min-h-0">
+          <div className="flex flex-col min-w-0 min-h-0">
             <div
               aria-live="polite"
               className="flex items-center justify-between text-[13px] text-[#94A3B8] mb-1.5"

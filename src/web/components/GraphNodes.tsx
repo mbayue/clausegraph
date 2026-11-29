@@ -69,7 +69,7 @@ export function ClauseFlowNode({ data }: NodeProps) {
           <span
             className={`text-[13px] font-medium ${
               trapSeverity === "CRITICAL"
-                ? "text-[#DC2626]"
+                ? "text-[#B91C1C]"
                 : trapSeverity === "HIGH"
                   ? "text-[#B45309]"
                   : "text-[#1D4ED8]"
@@ -117,11 +117,11 @@ export function TermFlowNode({ data }: NodeProps) {
         {undefinedRisk ? (
           <span className="font-semibold text-[#B45309]">Undefined</span>
         ) : amended ? (
-          <span className="font-semibold text-[#DC2626]">Amended</span>
+          <span className="font-semibold text-[#B91C1C]">Amended</span>
         ) : null}
       </div>
       <div className="mt-0.5 text-[14px] font-semibold text-[#0F172A]">
-        "{term.name}"
+        “{term.name}”
       </div>
     </div>
   );
@@ -138,7 +138,7 @@ export function MissingFlowNode({ data }: NodeProps) {
       } ${dimmed ? "opacity-25" : "opacity-100"}`}
     >
       <Handle type="target" position={Position.Left} className="!bg-[#DC2626] !w-2 !h-2" />
-      <div className="text-[13px] font-medium text-[#DC2626]">Missing section</div>
+      <div className="text-[13px] font-medium text-[#B91C1C]">Missing section</div>
       <div className="mt-0.5 font-mono-code text-[14px] font-semibold text-[#991B1B]">
         {missing.docHint ? `${missing.docHint} ` : ""}Section {missing.sectionId}
       </div>
