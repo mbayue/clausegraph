@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { DEMO_BUNDLES } from "../core/demoBundles.ts";
+import { extractWordText } from "../core/docxExtract.ts";
 import { parseContractBundle, type RawDocumentInput } from "../core/parser.ts";
 import { extractPdfText } from "../core/pdfExtract.ts";
 import { initRelateBrowser, type RelateEngine } from "../core/relateEngine.ts";
@@ -42,6 +43,13 @@ import type {
   SimulationResult,
   Trap,
 } from "../core/types.ts";
+import {
+  deleteCustomBundle,
+  getSavedActiveBundleId,
+  loadAllCustomBundles,
+  saveActiveBundleId,
+  saveCustomBundle,
+} from "./bundleStore.ts";
 import { CypherDrawer } from "./components/CypherDrawer.tsx";
 import {
   ClauseFlowNode,
@@ -83,11 +91,23 @@ export function App() {
   const [wasmReady, setWasmReady] = useState(false);
   const [wasmError, setWasmError] = useState<string | null>(null);
 
-  const [bundleId, setBundleId] = useState<string>(DEMO_BUNDLES[0].id);
+  const initialSavedIdRef = useRef<string | null>(getSavedActiveBundleId());
+  const hydratedRef = useRef(false);
+  const userSelectedRef = useRef(false);
+
   const [customBundles, setCustomBundles] = useState<ContractBundle[]>([]);
-  const [baseBundle, setBaseBundle] = useState<ContractBundle>(() =>
-    DEMO_BUNDLES[0].build()
-  );
+  const [bundleId, setBundleId] = useState<string>(() => {
+    const savedId = initialSavedIdRef.current;
+    if (savedId && DEMO_BUNDLES.some((b) => b.id === savedId)) {
+      return savedId;
+    }
+    return DEMO_BUNDLES[0].id;
+  });
+  const [baseBundle, setBaseBundle] = useState<ContractBundle>(() => {
+    const savedId = initialSavedIdRef.current;
+    const foundDemo = DEMO_BUNDLES.find((b) => b.id === savedId);
+    return (foundDemo ?? DEMO_BUNDLES[0]).build();
+  });
   const [baselineEngine, setBaselineEngine] = useState<RelateEngine | null>(
     null
   );
@@ -108,8 +128,38 @@ export function App() {
   const [searchResult, setSearchResult] = useState<HybridSearchResult | null>(
     null
   );
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Hydrate uploaded deals from IndexedDB on startup without clobbering user actions
+  useEffect(() => {
+    let cancelled = false;
+    loadAllCustomBundles().then((stored) => {
+      if (cancelled) return;
+      hydratedRef.current = true;
+      setCustomBundles((prev) => {
+        const inMemoryIds = new Set(prev.map((b) => b.id));
+        return [...stored.filter((b) => !inMemoryIds.has(b.id)), ...prev];
+      });
+      const savedId = initialSavedIdRef.current;
+      if (!userSelectedRef.current && savedId) {
+        const match = stored.find((b) => b.id === savedId);
+        if (match) {
+          setBundleId(match.id);
+          setBaseBundle(match);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    saveActiveBundleId(bundleId);
+  }, [bundleId]);
 
   useEffect(() => {
     initRelateBrowser()
@@ -121,8 +171,10 @@ export function App() {
 
   useEffect(() => {
     if (!wasmReady) return;
+    let createdEngine: RelateEngine | null = null;
     try {
       const baseEngine = seedRelateEngine(baseBundle);
+      createdEngine = baseEngine;
       const baseDetected = detectTraps(baseEngine, baseBundle);
       setBaselineEngine(baseEngine);
       setBaselineTraps(baseDetected);
@@ -140,6 +192,9 @@ export function App() {
         err instanceof Error ? err.message : "Failed to load contract graph."
       );
     }
+    return () => {
+      createdEngine?.dispose();
+    };
   }, [wasmReady, baseBundle]);
 
   useEffect(() => {
@@ -153,6 +208,9 @@ export function App() {
       runWhatIfSimulationWithEngine(baseBundle, mutations, baselineTraps);
     setSimulation(sim);
     setActiveEngine(simEngine);
+    return () => {
+      simEngine.dispose();
+    };
   }, [wasmReady, baseBundle, baselineEngine, baselineTraps, mutations]);
 
   const displayedBundle = simulation ? simulation.mutatedBundle : baseBundle;
@@ -181,17 +239,27 @@ export function App() {
     [mutations, selectedClauseId]
   );
 
-  // Re-run active Hybrid Context Search if the graph changes while searching
+  // Debounced Hybrid Context Search with visible error surfacing
   useEffect(() => {
     if (!activeEngine || !searchQuery.trim()) {
       setSearchResult(null);
+      setSearchError(null);
       return;
     }
-    try {
-      setSearchResult(runHybridContextSearch(activeEngine, searchQuery));
-    } catch {
-      setSearchResult(null);
-    }
+    const timer = setTimeout(() => {
+      try {
+        setSearchError(null);
+        setSearchResult(runHybridContextSearch(activeEngine, searchQuery));
+      } catch (err) {
+        setSearchResult(null);
+        setSearchError(
+          err instanceof Error
+            ? err.message
+            : "Search query failed in Relate WASM."
+        );
+      }
+    }, 150);
+    return () => clearTimeout(timer);
   }, [activeEngine, searchQuery]);
 
   const { nodes, edges } = useMemo(
@@ -229,27 +297,66 @@ export function App() {
   }, [activeTrap, displayedBundle, baseBundle]);
 
   const handleChangePrecedence = (docId: string, tier: number) => {
-    setBaseBundle((prev) => setDocumentPrecedence(prev, docId, tier));
+    const updated = setDocumentPrecedence(baseBundle, docId, tier);
+    setBaseBundle(updated);
     setMutations([]);
+    if (customBundles.some((b) => b.id === updated.id)) {
+      setCustomBundles((list) =>
+        list.map((b) => (b.id === updated.id ? updated : b))
+      );
+      void saveCustomBundle(updated).then((res) => {
+        if (!res.ok && res.error) setUploadError(res.error);
+      });
+    }
+  };
+
+  const deleteCurrentCustomBundle = () => {
+    if (!customBundles.some((b) => b.id === bundleId)) return;
+    userSelectedRef.current = true;
+    const idToDelete = bundleId;
+    setCustomBundles((prev) => prev.filter((b) => b.id !== idToDelete));
+    setBundleId(DEMO_BUNDLES[0].id);
+    saveActiveBundleId(DEMO_BUNDLES[0].id);
+    setMutations([]);
+    setActiveTrapId(null);
+    setSelectedClauseId(null);
+    setBaseBundle(DEMO_BUNDLES[0].build());
+    void deleteCustomBundle(idToDelete).then((res) => {
+      if (!res.ok && res.error) setUploadError(res.error);
+    });
+  };
+
+  const selectTrap = (trap: Trap) => {
+    setSearchQuery("");
+    setSearchResult(null);
+    setSearchError(null);
+    setActiveTrapId(trap.id);
+    setSelectedClauseId(trap.involvedClauseIds[0] ?? null);
   };
 
   const downloadSeedCypher = () => {
     const script = bundleToCypherScript(displayedBundle);
     const blob = new Blob([script], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
+    const safeSlug =
+      (displayedBundle.id || "clausegraph")
+        .replace(/[^a-zA-Z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "clausegraph";
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${displayedBundle.id || "clausegraph"}-seed.cypher`;
+    a.download = `${safeSlug}-seed.cypher`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const switchBundle = (id: string) => {
+    userSelectedRef.current = true;
     const demo = DEMO_BUNDLES.find((b) => b.id === id);
     if (demo) {
       setBundleId(id);
+      saveActiveBundleId(id);
       setMutations([]);
       setActiveTrapId(null);
       setSelectedClauseId(null);
@@ -259,6 +366,7 @@ export function App() {
     const custom = customBundles.find((b) => b.id === id);
     if (custom) {
       setBundleId(id);
+      saveActiveBundleId(id);
       setMutations([]);
       setActiveTrapId(null);
       setSelectedClauseId(custom.clauses[0]?.id ?? null);
@@ -267,15 +375,20 @@ export function App() {
   };
 
   const registerCustomBundle = (bundle: ContractBundle) => {
+    userSelectedRef.current = true;
     setCustomBundles((prev) => [
       ...prev.filter((b) => b.id !== bundle.id),
       bundle,
     ]);
     setBundleId(bundle.id);
+    saveActiveBundleId(bundle.id);
     setMutations([]);
     setActiveTrapId(null);
     setSelectedClauseId(bundle.clauses[0]?.id ?? null);
     setBaseBundle(bundle);
+    void saveCustomBundle(bundle).then((res) => {
+      if (!res.ok && res.error) setUploadError(res.error);
+    });
   };
 
   const handleUploadFiles = async (files: FileList | null) => {
@@ -317,6 +430,10 @@ export function App() {
         if (/\.pdf$/i.test(file.name)) {
           const buf = new Uint8Array(await file.arrayBuffer());
           const content = await extractPdfText(buf);
+          rawInputs.push({ filename: file.name, content });
+        } else if (/\.docx?$/i.test(file.name)) {
+          const buf = new Uint8Array(await file.arrayBuffer());
+          const content = await extractWordText(buf, file.name);
           rawInputs.push({ filename: file.name, content });
         } else {
           const content = await file.text();
@@ -436,11 +553,14 @@ export function App() {
     <div
       className="h-screen flex flex-col bg-[#F6F8FA] text-[#0F172A] overflow-hidden relative"
       onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return;
         e.preventDefault();
         if (!isDragging) setIsDragging(true);
       }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setIsDragging(false);
+        if (!e.currentTarget.contains(e.relatedTarget as globalThis.Node | null)) {
+          setIsDragging(false);
+        }
       }}
       onDrop={(e) => {
         e.preventDefault();
@@ -458,7 +578,7 @@ export function App() {
               Drop contracts to analyze locally
             </div>
             <p className="mt-1 text-[13px] text-[#475569]">
-              Supports .md, .txt, .pdf, and ClauseGraph .json bundles
+              Supports .md, .txt, .pdf, .docx, and ClauseGraph .json bundles
             </p>
           </div>
         </div>
@@ -513,13 +633,25 @@ export function App() {
             )}
           </select>
 
+          {customBundles.some((b) => b.id === bundleId) && (
+            <button
+              type="button"
+              onClick={deleteCurrentCustomBundle}
+              aria-label="Remove uploaded deal"
+              title="Remove uploaded deal"
+              className="p-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#475569] hover:text-[#DC2626] hover:border-[#FECACA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
+
           <input
             ref={fileInputRef}
             name="contractFiles"
             aria-label="Upload contract files"
             type="file"
             multiple
-            accept=".md,.txt,.pdf,.json"
+            accept=".md,.txt,.pdf,.docx,.doc,.json"
             className="hidden"
             onChange={(e) => handleUploadFiles(e.target.files)}
           />
@@ -534,14 +666,15 @@ export function App() {
           </button>
 
           {/* Hybrid Context Search (Relate Vector + 1-hop Graph) */}
-          <div className="relative hidden md:flex items-center w-[240px] lg:w-[290px]">
+          <div className="relative flex items-center min-w-[140px] w-[180px] md:w-[240px] lg:w-[290px]">
             <Search
               className="w-3.5 h-3.5 text-[#64748B] absolute left-3 pointer-events-none"
               aria-hidden="true"
             />
             <input
               name="hybridSearch"
-              type="search"
+              type="text"
+              role="searchbox"
               autoComplete="off"
               aria-label="Hybrid Context Search across clauses"
               placeholder="Search by meaning (e.g. breach)…"
@@ -554,7 +687,7 @@ export function App() {
                 type="button"
                 onClick={() => setSearchQuery("")}
                 aria-label="Clear search"
-                className="absolute right-2 p-0.5 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                className="absolute right-2 p-0.5 rounded text-[#64748B] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
@@ -616,7 +749,10 @@ export function App() {
           aria-live="polite"
           className="px-5 py-2.5 bg-[#FEF2F2] border-b border-[#FECACA] text-[13px] text-[#DC2626] flex items-center justify-between"
         >
-          <span>Upload error: {uploadError}. Try selecting .md, .txt, .pdf, or .json files.</span>
+          <span>
+            Upload error: {uploadError.replace(/\.+$/, "")}. Try selecting .md,
+            .txt, .pdf, .docx, or .json files.
+          </span>
           <button
             type="button"
             onClick={() => setUploadError(null)}
@@ -675,10 +811,7 @@ export function App() {
                   trap={trap}
                   active={activeTrapId === trap.id}
                   statusTag="New from redline"
-                  onClick={() => {
-                    setActiveTrapId(trap.id);
-                    setSelectedClauseId(trap.involvedClauseIds[0] ?? null);
-                  }}
+                  onClick={() => selectTrap(trap)}
                 />
               ))}
 
@@ -691,10 +824,7 @@ export function App() {
                   key={trap.id}
                   trap={trap}
                   active={activeTrapId === trap.id}
-                  onClick={() => {
-                    setActiveTrapId(trap.id);
-                    setSelectedClauseId(trap.involvedClauseIds[0] ?? null);
-                  }}
+                  onClick={() => selectTrap(trap)}
                 />
               ))}
 
@@ -755,6 +885,8 @@ export function App() {
                           <option value={1}>T1</option>
                           <option value={2}>T2</option>
                           <option value={3}>T3</option>
+                          <option value={4}>T4</option>
+                          <option value={5}>T5</option>
                         </select>
                         <span className="font-medium text-[#0F172A] truncate">
                           {doc.id}
@@ -772,7 +904,28 @@ export function App() {
 
         {/* Center canvas: Interactive contract graph */}
         <main id="main-graph" className="flex-1 relative min-w-0 bg-[#F6F8FA]">
-          {searchResult ? (
+          {searchError ? (
+            <div className="absolute top-3.5 left-4 right-4 z-10 pointer-events-none flex justify-center">
+              <div
+                role="alert"
+                aria-live="polite"
+                className="pointer-events-auto max-w-2xl w-full rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 flex items-center justify-between gap-3 text-[13px] text-[#DC2626] shadow-sm"
+              >
+                <span>Search error: {searchError}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setSearchError(null);
+                  }}
+                  aria-label="Dismiss search error"
+                  className="p-1 rounded text-[#991B1B] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626]/40 cursor-pointer"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          ) : searchResult ? (
             <div className="absolute top-3.5 left-4 right-4 z-10 pointer-events-none flex justify-center">
               <div className="pointer-events-auto max-w-2xl w-full rounded-lg border border-[#BFDBFE] bg-white/95 backdrop-blur-sm shadow-sm px-4 py-3 space-y-2">
                 <div className="flex items-center justify-between gap-3">
@@ -809,7 +962,7 @@ export function App() {
                         key={hit.clauseId}
                         type="button"
                         onClick={() => setSelectedClauseId(hit.clauseId)}
-                        className="text-[13px] text-left hover:underline cursor-pointer"
+                        className="text-[13px] text-left rounded hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
                       >
                         <span className="font-mono-code font-semibold text-[#1D4ED8]">
                           {Math.round(hit.score * 100)}%
@@ -929,7 +1082,7 @@ export function App() {
 
           <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-5">
             {/* Conflict Comparison when active Trap spans 2+ clauses */}
-            {conflictClauses.length >= 2 && activeTrap && (
+            {!searchResult && conflictClauses.length >= 2 && activeTrap && (
               <div className="pb-4 border-b border-[#DCE3EC] space-y-2.5">
                 <div className="flex items-baseline justify-between gap-2">
                   <h3 className="text-[13px] font-semibold text-[#0F172A]">
@@ -940,7 +1093,7 @@ export function App() {
                   </span>
                 </div>
                 <div
-                  role="tablist"
+                  role="group"
                   aria-label="Conflicting clauses"
                   className="inline-flex w-full rounded-md border border-[#CBD5E1] bg-[#F6F8FA] p-0.5"
                 >
@@ -950,10 +1103,9 @@ export function App() {
                       <button
                         key={c.id}
                         type="button"
-                        role="tab"
-                        aria-selected={isCurrent}
+                        aria-pressed={isCurrent}
                         onClick={() => setSelectedClauseId(c.id)}
-                        className={`flex-1 py-1 px-2 text-[13px] font-mono-code font-medium rounded smooth-interactive cursor-pointer truncate ${
+                        className={`flex-1 py-1 px-2 text-[13px] font-mono-code font-medium rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer truncate ${
                           isCurrent
                             ? "bg-white text-[#1D4ED8] shadow-xs"
                             : "text-[#475569] hover:text-[#0F172A]"
@@ -980,12 +1132,14 @@ export function App() {
                     if (c.noticeDays != null) facts.push(`${c.noticeDays}d notice`);
                     if (c.governingLaw) facts.push(c.governingLaw);
                     return (
-                      <div
+                      <button
                         key={c.id}
-                        className={`text-[13px] pl-2.5 border-l-2 ${
+                        type="button"
+                        onClick={() => setSelectedClauseId(c.id)}
+                        className={`w-full text-left text-[13px] pl-2.5 py-0.5 border-l-2 rounded-r focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer ${
                           selectedClause?.id === c.id
-                            ? "border-[#1D4ED8]"
-                            : "border-[#CBD5E1]"
+                            ? "border-[#1D4ED8] bg-[#EFF3F8]/60"
+                            : "border-[#CBD5E1] hover:bg-[#F6F8FA]"
                         }`}
                       >
                         <div className="flex items-baseline justify-between gap-2">
@@ -1001,7 +1155,7 @@ export function App() {
                         <p className="text-[#475569] line-clamp-2 leading-snug mt-0.5">
                           {c.body}
                         </p>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
@@ -1241,7 +1395,7 @@ function TrapRow({
     <button
       type="button"
       onClick={onClick}
-      className={`w-full text-left px-4 py-3 border-l-[3px] smooth-interactive cursor-pointer ${
+      className={`w-full text-left px-4 py-3 border-l-[3px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer ${
         active
           ? `${leftBar} bg-[#EFF3F8]`
           : "border-l-transparent bg-white hover:bg-[#F6F8FA]"

@@ -6,6 +6,8 @@ Read `GLOSSARY.md` for canonical domain terminology and `docs/adr/` for architec
 
 **Verification gate:** run `npm run check` (`tsc --noEmit && vitest run && vite build`) before finishing any change.
 
+**Feature completion loop:** after implementing each feature, run **independent code review → independent reverification of review findings → fix verified findings + `npm run check` → retro**.
+
 ## Architecture Boundaries
 - `src/core/` — Isomorphic domain, parser, local embedder, Relate WASM engine, 5-trap suite, What-If simulator, and demo bundles. Zero React/DOM imports; Node-only WASM boot is isolated in `src/core/relateNode.ts`.
 - `src/cli/` — Node.js CLI wrapper around `src/core/`.
