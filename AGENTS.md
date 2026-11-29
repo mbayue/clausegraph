@@ -1,14 +1,12 @@
-# ClauseGraph — Agent & Developer Guide
+# ClauseGraph
 
-Read `GLOSSARY.md` for canonical domain terminology and `docs/adr/` for key architectural decisions before modifying code.
+Read `GLOSSARY.md` for canonical domain terminology and `docs/adr/` for architectural decisions before modifying code.
 
-## Commands
-- `npm test` — Run Vitest unit & integration suite (includes live `@relate/relate-wasm` Cypher & vector tests).
-- `npm run dev` — Start Vite web workbench.
-- `npm run build` — Type-check and build production web bundle.
-- `npm run cli -- <args>` — Run the Node.js CLI (`analyze`, `export`, `query`).
+**Gotchas & UI verification** (`docs/gotchas.md`): read before touching `@relate/relate-wasm`, `pdfjs-dist`, `@xyflow/react`, or `src/web/`.
+
+**Verification gate:** run `npm run check` (`tsc --noEmit && vitest run && vite build`) before finishing any change.
 
 ## Architecture Boundaries
-- `src/core/` — Pure TypeScript domain, deterministic parser, local embedder, Relate WASM graph engine, 5-trap Cypher/vector suite, What-If simulator, and built-in demo bundles. Zero DOM/React imports; runs identically in Node.js and the browser.
-- `src/cli/` — Node.js CLI wrapper around `src/core/` (file I/O, PDF extraction, colorized terminal reports, `.cypher`/JSON export for `relate serve`).
-- `src/web/` — React + Vite + React Flow interactive Forensic Legal Dossier running `@relate/relate-wasm` directly in-browser.
+- `src/core/` — Isomorphic domain, parser, local embedder, Relate WASM engine, 5-trap suite, What-If simulator, and demo bundles. Zero React/DOM imports; Node-only WASM boot is isolated in `src/core/relateNode.ts`.
+- `src/cli/` — Node.js CLI wrapper around `src/core/`.
+- `src/web/` — React + Vite + React Flow workbench running `@relate/relate-wasm` in-browser.

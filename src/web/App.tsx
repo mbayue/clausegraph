@@ -25,6 +25,7 @@ import { initRelateBrowser, type RelateEngine } from "../core/relateEngine.ts";
 import { seedRelateEngine } from "../core/seeder.ts";
 import {
   generateRedlineMemo,
+  mergeParamOverride,
   runWhatIfSimulationWithEngine,
 } from "../core/simulator.ts";
 import { detectTraps } from "../core/traps.ts";
@@ -108,18 +109,24 @@ export function App() {
 
   useEffect(() => {
     if (!wasmReady) return;
-    const baseEngine = seedRelateEngine(baseBundle);
-    const baseDetected = detectTraps(baseEngine, baseBundle);
-    setBaselineEngine(baseEngine);
-    setBaselineTraps(baseDetected);
-    setActiveEngine(baseEngine);
-    setSimulation(null);
-    if (baseDetected.length > 0) {
-      setActiveTrapId(baseDetected[0].id);
-      setSelectedClauseId(baseDetected[0].involvedClauseIds[0] ?? null);
-    } else {
-      setActiveTrapId(null);
-      setSelectedClauseId(baseBundle.clauses[0]?.id ?? null);
+    try {
+      const baseEngine = seedRelateEngine(baseBundle);
+      const baseDetected = detectTraps(baseEngine, baseBundle);
+      setBaselineEngine(baseEngine);
+      setBaselineTraps(baseDetected);
+      setActiveEngine(baseEngine);
+      setSimulation(null);
+      if (baseDetected.length > 0) {
+        setActiveTrapId(baseDetected[0].id);
+        setSelectedClauseId(baseDetected[0].involvedClauseIds[0] ?? null);
+      } else {
+        setActiveTrapId(null);
+        setSelectedClauseId(baseBundle.clauses[0]?.id ?? null);
+      }
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : "Failed to load contract graph."
+      );
     }
   }, [wasmReady, baseBundle]);
 
@@ -213,9 +220,29 @@ export function App() {
       const fileArray = Array.from(files);
       if (fileArray.length === 1 && fileArray[0].name.endsWith(".json")) {
         const text = await fileArray[0].text();
-        const parsed = JSON.parse(text) as ContractBundle;
+        const parsed = JSON.parse(text) as Partial<ContractBundle>;
+        if (
+          !parsed ||
+          !Array.isArray(parsed.documents) ||
+          !Array.isArray(parsed.clauses) ||
+          !Array.isArray(parsed.definedTerms) ||
+          !Array.isArray(parsed.citations) ||
+          !Array.isArray(parsed.amendments) ||
+          !Array.isArray(parsed.termUsages) ||
+          !Array.isArray(parsed.missingSections)
+        ) {
+          throw new Error(
+            "Invalid ClauseGraph JSON bundle: missing documents, clauses, or edge arrays."
+          );
+        }
         const id = parsed.id || `upload-${Date.now()}`;
-        registerCustomBundle({ ...parsed, id });
+        registerCustomBundle({
+          ...(parsed as ContractBundle),
+          id,
+          name: parsed.name || fileArray[0].name,
+          parties: parsed.parties ?? [],
+          deadlines: parsed.deadlines ?? [],
+        });
         return;
       }
 
@@ -288,29 +315,7 @@ export function App() {
     clauseId: string,
     patch: { capAmount?: number | null; noticeDays?: number | null }
   ) => {
-    setMutations((prev) => {
-      const existing = prev.find(
-        (m): m is Extract<RedlineMutation, { type: "override_param" }> =>
-          m.type === "override_param" && m.clauseId === clauseId
-      );
-      const rest = prev.filter(
-        (m) => !(m.type === "override_param" && m.clauseId === clauseId)
-      );
-      return [
-        ...rest,
-        {
-          type: "override_param",
-          clauseId,
-          ...(existing?.capAmount !== undefined
-            ? { capAmount: existing.capAmount }
-            : {}),
-          ...(existing?.noticeDays !== undefined
-            ? { noticeDays: existing.noticeDays }
-            : {}),
-          ...patch,
-        },
-      ];
-    });
+    setMutations((prev) => mergeParamOverride(prev, clauseId, patch));
   };
 
   const copyRedlineMemo = async () => {

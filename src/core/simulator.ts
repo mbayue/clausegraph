@@ -2,6 +2,31 @@ import { seedRelateEngine } from "./seeder.ts";
 import { detectTraps } from "./traps.ts";
 import type { ContractBundle, RedlineMutation, SimulationResult, Trap } from "./types.ts";
 
+export function mergeParamOverride(
+  mutations: RedlineMutation[],
+  clauseId: string,
+  patch: { capAmount?: number | null; noticeDays?: number | null; governingLaw?: string | null }
+): RedlineMutation[] {
+  const existing = mutations.find(
+    (m): m is Extract<RedlineMutation, { type: "override_param" }> =>
+      m.type === "override_param" && m.clauseId === clauseId
+  );
+  const rest = mutations.filter(
+    (m) => !(m.type === "override_param" && m.clauseId === clauseId)
+  );
+  return [
+    ...rest,
+    {
+      type: "override_param",
+      clauseId,
+      ...(existing?.capAmount !== undefined ? { capAmount: existing.capAmount } : {}),
+      ...(existing?.noticeDays !== undefined ? { noticeDays: existing.noticeDays } : {}),
+      ...(existing?.governingLaw !== undefined ? { governingLaw: existing.governingLaw } : {}),
+      ...patch,
+    },
+  ];
+}
+
 export function applyRedlineMutations(
   bundle: ContractBundle,
   mutations: RedlineMutation[]
