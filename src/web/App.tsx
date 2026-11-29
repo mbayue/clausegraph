@@ -11,17 +11,28 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Cpu,
   Download,
   FileText,
   RotateCcw,
   Scale,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
+import {
+  generateTrapAdvisory,
+  getGroundedClauseIds,
+  getProviderHostname,
+  isLocalProviderUrl,
+  type TrapAdvisory,
+} from "../core/ai/advisory.ts";
 import { DEMO_BUNDLES } from "../core/demoBundles.ts";
 import { extractWordText } from "../core/docxExtract.ts";
+import { EMBEDDING_DIM, EMBEDDING_PROFILES } from "../core/embedder.ts";
+import { embedQueryNeural, embedTextsNeural } from "../core/neuralEmbedder.ts";
 import { parseContractBundle, type RawDocumentInput } from "../core/parser.ts";
 import { extractPdfText } from "../core/pdfExtract.ts";
 import { initRelateBrowser, type RelateEngine } from "../core/relateEngine.ts";
@@ -39,10 +50,17 @@ import {
 import { detectTraps } from "../core/traps.ts";
 import type {
   ContractBundle,
+  EmbeddingProfileId,
   RedlineMutation,
   SimulationResult,
   Trap,
 } from "../core/types.ts";
+import {
+  isAiAdvisoryReady,
+  loadAiSettings,
+  saveAiSettings,
+  type StoredAiSettings,
+} from "./aiSettings.ts";
 import {
   deleteCustomBundle,
   getSavedActiveBundleId,
@@ -50,6 +68,7 @@ import {
   saveActiveBundleId,
   saveCustomBundle,
 } from "./bundleStore.ts";
+import { AiSettingsModal } from "./components/AiSettingsModal.tsx";
 import { CypherDrawer } from "./components/CypherDrawer.tsx";
 import {
   ClauseFlowNode,
@@ -108,11 +127,16 @@ export function App() {
     const foundDemo = DEMO_BUNDLES.find((b) => b.id === savedId);
     return (foundDemo ?? DEMO_BUNDLES[0]).build();
   });
-  const [baselineEngine, setBaselineEngine] = useState<RelateEngine | null>(
-    null
-  );
-  const [baselineTraps, setBaselineTraps] = useState<Trap[]>([]);
-  const [activeEngine, setActiveEngine] = useState<RelateEngine | null>(null);
+  const [baselineState, setBaselineState] = useState<{
+    bundle: ContractBundle;
+    engine: RelateEngine;
+    traps: Trap[];
+    profile: EmbeddingProfileId;
+  } | null>(null);
+  const [activeEngineState, setActiveEngineState] = useState<{
+    engine: RelateEngine;
+    profile: EmbeddingProfileId;
+  } | null>(null);
 
   const [mutations, setMutations] = useState<RedlineMutation[]>([]);
   const [simulation, setSimulation] = useState<SimulationResult | null>(null);
@@ -129,6 +153,32 @@ export function App() {
     null
   );
   const [searchError, setSearchError] = useState<string | null>(null);
+
+  const [embeddingProfile, setEmbeddingProfile] =
+    useState<EmbeddingProfileId>("deterministic-64");
+  const [neuralState, setNeuralState] = useState<{
+    loading: boolean;
+    progress?: number;
+    error: string | null;
+  }>({ loading: false, error: null });
+  const neuralVectorCacheRef = useRef<Map<string, number[]>>(new Map());
+  const [neuralCacheTick, setNeuralCacheTick] = useState(0);
+
+  const [aiSettings, setAiSettings] = useState<StoredAiSettings>(() =>
+    loadAiSettings()
+  );
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
+  const [advisoryCache, setAdvisoryCache] = useState<
+    Record<string, TrapAdvisory>
+  >({});
+  const [advisoryLoadingKey, setAdvisoryLoadingKey] = useState<string | null>(
+    null
+  );
+  const [advisoryError, setAdvisoryError] = useState<string | null>(null);
+  const [copiedRedlineKey, setCopiedRedlineKey] = useState<string | null>(null);
+  const advisoryAbortRef = useRef<AbortController | null>(null);
+  const memoCopyTimerRef = useRef<number | null>(null);
+  const redlineCopyTimerRef = useRef<number | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -169,25 +219,138 @@ export function App() {
       );
   }, []);
 
+  // Populate local MiniLM 384-dim vectors when user opts into neural embeddings
+  useEffect(() => {
+    if (embeddingProfile !== "neural-minilm-384") {
+      setNeuralState((prev) =>
+        prev.loading ? { loading: false, error: prev.error } : prev
+      );
+      return;
+    }
+
+    const cache = neuralVectorCacheRef.current;
+    const missing = baseBundle.clauses.filter(
+      (c) => !cache.has(`${c.title}\u0000${c.body}`)
+    );
+    if (missing.length === 0) {
+      setNeuralState((prev) =>
+        prev.loading ? { loading: false, error: prev.error } : prev
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    setNeuralState({ loading: true, progress: undefined, error: null });
+    embedTextsNeural(
+      missing.map((c) => `${c.title} ${c.body}`),
+      {
+        signal: controller.signal,
+        onProgress: (info) => {
+          if (controller.signal.aborted) return;
+          if (typeof info.progress === "number") {
+            const pct = Math.round(info.progress);
+            setNeuralState((prev) =>
+              prev.progress === pct
+                ? prev
+                : { ...prev, loading: true, progress: pct }
+            );
+          }
+        },
+      }
+    )
+      .then((vectors) => {
+        if (controller.signal.aborted) return;
+        missing.forEach((clause, idx) => {
+          cache.set(`${clause.title}\u0000${clause.body}`, vectors[idx]);
+        });
+        setNeuralState({ loading: false, error: null });
+        setNeuralCacheTick((n) => n + 1);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setNeuralState({
+          loading: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to load local MiniLM neural embedder.",
+        });
+        setEmbeddingProfile("deterministic-64");
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [embeddingProfile, baseBundle]);
+
+  const seededBaseBundle = useMemo<ContractBundle>(() => {
+    const cache = neuralVectorCacheRef.current;
+    const allCached =
+      embeddingProfile === "neural-minilm-384" &&
+      baseBundle.clauses.every((c) => cache.has(`${c.title}\u0000${c.body}`));
+
+    if (allCached) {
+      return {
+        ...baseBundle,
+        embeddingProfile: "neural-minilm-384",
+        clauses: baseBundle.clauses.map((c) => ({
+          ...c,
+          embedding: cache.get(`${c.title}\u0000${c.body}`),
+        })),
+      };
+    }
+
+    return {
+      ...baseBundle,
+      embeddingProfile: "deterministic-64",
+      clauses: baseBundle.clauses.map((c) => ({
+        ...c,
+        embedding:
+          c.embedding &&
+          c.embedding.length === EMBEDDING_DIM &&
+          c.embedding.every((v) => typeof v === "number" && Number.isFinite(v))
+            ? c.embedding
+            : undefined,
+      })),
+    };
+  }, [baseBundle, embeddingProfile, neuralCacheTick]);
+
+  // Effect 1: Build baseline Relate engine whenever seededBaseBundle changes
   useEffect(() => {
     if (!wasmReady) return;
     let createdEngine: RelateEngine | null = null;
     try {
-      const baseEngine = seedRelateEngine(baseBundle);
+      const baseEngine = seedRelateEngine(seededBaseBundle);
       createdEngine = baseEngine;
-      const baseDetected = detectTraps(baseEngine, baseBundle);
-      setBaselineEngine(baseEngine);
-      setBaselineTraps(baseDetected);
-      setActiveEngine(baseEngine);
-      setSimulation(null);
-      if (baseDetected.length > 0) {
-        setActiveTrapId(baseDetected[0].id);
-        setSelectedClauseId(baseDetected[0].involvedClauseIds[0] ?? null);
-      } else {
-        setActiveTrapId(null);
-        setSelectedClauseId(baseBundle.clauses[0]?.id ?? null);
-      }
+      const baseDetected = detectTraps(baseEngine, seededBaseBundle);
+      const profile = seededBaseBundle.embeddingProfile ?? "deterministic-64";
+
+      setBaselineState({
+        bundle: seededBaseBundle,
+        engine: baseEngine,
+        traps: baseDetected,
+        profile,
+      });
+
+      // Preserve current trap/clause focus across profile toggles when still valid
+      setActiveTrapId((prev) =>
+        prev && baseDetected.some((t) => t.id === prev)
+          ? prev
+          : (baseDetected[0]?.id ?? null)
+      );
+      setSelectedClauseId((prev) =>
+        prev && seededBaseBundle.clauses.some((c) => c.id === prev)
+          ? prev
+          : (baseDetected[0]?.involvedClauseIds[0] ??
+            seededBaseBundle.clauses[0]?.id ??
+            null)
+      );
     } catch (err) {
+      createdEngine?.dispose();
+      createdEngine = null;
+      setBaselineState(null);
+      setActiveEngineState(null);
+      setSimulation(null);
       setUploadError(
         err instanceof Error ? err.message : "Failed to load contract graph."
       );
@@ -195,25 +358,53 @@ export function App() {
     return () => {
       createdEngine?.dispose();
     };
-  }, [wasmReady, baseBundle]);
+  }, [wasmReady, seededBaseBundle]);
 
+  // Effect 2: Synchronize active engine + What-If simulation only against matching baseline
   useEffect(() => {
-    if (!wasmReady || !baselineEngine) return;
+    if (!wasmReady || !baselineState || baselineState.bundle !== seededBaseBundle) {
+      return;
+    }
     if (mutations.length === 0) {
-      setActiveEngine(baselineEngine);
+      setActiveEngineState({
+        engine: baselineState.engine,
+        profile: baselineState.profile,
+      });
       setSimulation(null);
       return;
     }
-    const { simulation: sim, engine: simEngine } =
-      runWhatIfSimulationWithEngine(baseBundle, mutations, baselineTraps);
-    setSimulation(sim);
-    setActiveEngine(simEngine);
+    let simEngine: RelateEngine | null = null;
+    try {
+      const result = runWhatIfSimulationWithEngine(
+        seededBaseBundle,
+        mutations,
+        baselineState.traps
+      );
+      simEngine = result.engine;
+      setSimulation(result.simulation);
+      setActiveEngineState({
+        engine: result.engine,
+        profile: baselineState.profile,
+      });
+    } catch (err) {
+      simEngine?.dispose();
+      simEngine = null;
+      setSimulation(null);
+      setActiveEngineState({
+        engine: baselineState.engine,
+        profile: baselineState.profile,
+      });
+      setUploadError(
+        err instanceof Error ? err.message : "Failed to run What-If simulation."
+      );
+    }
     return () => {
-      simEngine.dispose();
+      simEngine?.dispose();
     };
-  }, [wasmReady, baseBundle, baselineEngine, baselineTraps, mutations]);
+  }, [wasmReady, seededBaseBundle, baselineState, mutations]);
 
-  const displayedBundle = simulation ? simulation.mutatedBundle : baseBundle;
+  const baselineTraps = baselineState?.traps ?? [];
+  const displayedBundle = simulation ? simulation.mutatedBundle : seededBaseBundle;
   const displayedTraps = simulation ? simulation.simulatedTraps : baselineTraps;
 
   const activeTrap = useMemo(
@@ -225,10 +416,10 @@ export function App() {
     if (!selectedClauseId) return null;
     return (
       displayedBundle.clauses.find((c) => c.id === selectedClauseId) ??
-      baseBundle.clauses.find((c) => c.id === selectedClauseId) ??
+      seededBaseBundle.clauses.find((c) => c.id === selectedClauseId) ??
       null
     );
-  }, [displayedBundle, baseBundle, selectedClauseId]);
+  }, [displayedBundle, seededBaseBundle, selectedClauseId]);
 
   const isSelectedStruck = useMemo(
     () =>
@@ -239,28 +430,48 @@ export function App() {
     [mutations, selectedClauseId]
   );
 
-  // Debounced Hybrid Context Search with visible error surfacing
+  // Debounced Hybrid Context Search synced with atomic active engine & profile
   useEffect(() => {
-    if (!activeEngine || !searchQuery.trim()) {
+    if (!activeEngineState || !searchQuery.trim()) {
       setSearchResult(null);
       setSearchError(null);
       return;
     }
+    let cancelled = false;
+    const { engine: engineSnapshot, profile: profileSnapshot } = activeEngineState;
     const timer = setTimeout(() => {
-      try {
-        setSearchError(null);
-        setSearchResult(runHybridContextSearch(activeEngine, searchQuery));
-      } catch (err) {
-        setSearchResult(null);
-        setSearchError(
-          err instanceof Error
-            ? err.message
-            : "Search query failed in Relate WASM."
-        );
-      }
+      void (async () => {
+        try {
+          setSearchError(null);
+          if (profileSnapshot === "neural-minilm-384") {
+            const queryVector = await embedQueryNeural(searchQuery);
+            if (cancelled) return;
+            setSearchResult(
+              runHybridContextSearch(engineSnapshot, searchQuery, {
+                queryVector,
+                minScore: EMBEDDING_PROFILES["neural-minilm-384"].searchMinScore,
+              })
+            );
+          } else {
+            if (cancelled) return;
+            setSearchResult(runHybridContextSearch(engineSnapshot, searchQuery));
+          }
+        } catch (err) {
+          if (cancelled) return;
+          setSearchResult(null);
+          setSearchError(
+            err instanceof Error
+              ? err.message
+              : "Search query failed in Relate WASM."
+          );
+        }
+      })();
     }, 150);
-    return () => clearTimeout(timer);
-  }, [activeEngine, searchQuery]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeEngineState, searchQuery]);
 
   const { nodes, edges } = useMemo(
     () =>
@@ -397,7 +608,7 @@ export function App() {
     setUploadError(null);
     try {
       const fileArray = Array.from(files);
-      if (fileArray.length === 1 && fileArray[0].name.endsWith(".json")) {
+      if (fileArray.length === 1 && /\.json$/i.test(fileArray[0].name)) {
         const text = await fileArray[0].text();
         const parsed = JSON.parse(text) as Partial<ContractBundle>;
         if (
@@ -501,6 +712,30 @@ export function App() {
     setMutations((prev) => mergeParamOverride(prev, clauseId, patch));
   };
 
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (memoCopyTimerRef.current !== null) {
+        window.clearTimeout(memoCopyTimerRef.current);
+      }
+      if (redlineCopyTimerRef.current !== null) {
+        window.clearTimeout(redlineCopyTimerRef.current);
+      }
+    };
+  }, []);
+
   const copyRedlineMemo = async () => {
     const simResult: SimulationResult =
       simulation ?? {
@@ -514,18 +749,98 @@ export function App() {
         mutatedBundle: baseBundle,
       };
     const memo = generateRedlineMemo(baseBundle, simResult);
-    try {
-      await navigator.clipboard.writeText(memo);
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = memo;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-    }
+    await copyText(memo);
     setCopiedMemo(true);
-    setTimeout(() => setCopiedMemo(false), 2000);
+    if (memoCopyTimerRef.current !== null) {
+      window.clearTimeout(memoCopyTimerRef.current);
+    }
+    memoCopyTimerRef.current = window.setTimeout(() => {
+      memoCopyTimerRef.current = null;
+      setCopiedMemo(false);
+    }, 2000);
+  };
+
+  const currentAdvisoryKey = useMemo(() => {
+    if (!activeTrap) return null;
+    const precSig = displayedBundle.documents
+      .map((d) => `${d.id}:${d.precedence}`)
+      .join(",");
+    return [
+      displayedBundle.id,
+      displayedBundle.embeddingProfile ?? "deterministic-64",
+      activeTrap.id,
+      activeTrap.summary,
+      aiSettings.kind,
+      aiSettings.model.trim(),
+      aiSettings.baseUrl.trim(),
+      precSig,
+      JSON.stringify(mutations),
+    ].join("::");
+  }, [
+    activeTrap,
+    displayedBundle.id,
+    displayedBundle.embeddingProfile,
+    displayedBundle.documents,
+    aiSettings,
+    mutations,
+  ]);
+
+  useEffect(() => {
+    setAdvisoryError(null);
+    return () => {
+      advisoryAbortRef.current?.abort();
+      advisoryAbortRef.current = null;
+      setAdvisoryLoadingKey(null);
+    };
+  }, [currentAdvisoryKey]);
+
+  const handleSaveAiSettings = (next: StoredAiSettings) => {
+    if (!next.enabled || next.kind !== aiSettings.kind || next.baseUrl !== aiSettings.baseUrl || next.model !== aiSettings.model) {
+      advisoryAbortRef.current?.abort();
+      advisoryAbortRef.current = null;
+      setAdvisoryLoadingKey(null);
+    }
+    setAiSettings(next);
+    const res = saveAiSettings(next);
+    if (!res.ok && res.error) {
+      setUploadError(res.error);
+    }
+  };
+
+  const handleGenerateAdvisory = async () => {
+    if (!activeTrap || !currentAdvisoryKey) return;
+    if (!isAiAdvisoryReady(aiSettings)) {
+      setAiSettingsOpen(true);
+      return;
+    }
+
+    advisoryAbortRef.current?.abort();
+    const controller = new AbortController();
+    advisoryAbortRef.current = controller;
+    const keySnapshot = currentAdvisoryKey;
+    setAdvisoryLoadingKey(keySnapshot);
+    setAdvisoryError(null);
+
+    try {
+      const result = await generateTrapAdvisory(
+        activeTrap,
+        displayedBundle,
+        aiSettings,
+        { signal: controller.signal }
+      );
+      if (controller.signal.aborted) return;
+      setAdvisoryCache((prev) => ({ ...prev, [keySnapshot]: result }));
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setAdvisoryError(
+        err instanceof Error ? err.message : "Failed to generate AI Advisory."
+      );
+    } finally {
+      if (advisoryAbortRef.current === controller) {
+        advisoryAbortRef.current = null;
+      }
+      setAdvisoryLoadingKey((curr) => (curr === keySnapshot ? null : curr));
+    }
   };
 
   const onNodeClick = useCallback((_: React.MouseEvent, node: Node) => {
@@ -592,15 +907,15 @@ export function App() {
       </a>
 
       {/* Single-line architectural top bar */}
-      <header className="h-14 px-5 border-b border-[#DCE3EC] bg-white flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex items-center gap-2.5 shrink-0">
+      <header className="h-14 px-4 border-b border-[#DCE3EC] bg-white flex items-center justify-between gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 shrink-0">
             <div className="w-8 h-8 rounded-lg bg-[#0F172A] text-white flex items-center justify-center">
               <Scale className="w-4 h-4" aria-hidden="true" />
             </div>
             <h1
               translate="no"
-              className="text-[19px] font-bold tracking-[-0.03em] text-[#0F172A]"
+              className="text-[18px] xl:text-[19px] font-bold tracking-[-0.03em] text-[#0F172A]"
             >
               ClauseGraph
             </h1>
@@ -613,7 +928,7 @@ export function App() {
             aria-label="Select contract bundle"
             value={bundleId}
             onChange={(e) => switchBundle(e.target.value)}
-            className="text-[13px] font-medium bg-[#F6F8FA] border border-[#CBD5E1] rounded-md px-3 py-1.5 text-[#0F172A] max-w-[230px] truncate cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:border-[#1D4ED8]"
+            className="text-[13px] font-medium bg-[#F6F8FA] border border-[#CBD5E1] rounded-md px-2.5 py-1.5 text-[#0F172A] min-w-[96px] max-w-[125px] xl:max-w-[195px] truncate cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:border-[#1D4ED8]"
           >
             <optgroup label="Demo bundles">
               {DEMO_BUNDLES.map((b) => (
@@ -659,16 +974,17 @@ export function App() {
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={uploading}
-            className="inline-flex items-center gap-1.5 text-[13px] font-medium px-3 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
+            aria-busy={uploading}
+            className="inline-flex items-center gap-1.5 text-[13px] font-medium px-2.5 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
           >
             <Upload className="w-3.5 h-3.5 text-[#475569]" aria-hidden="true" />
             {uploading ? "Parsing…" : "Upload"}
           </button>
 
           {/* Hybrid Context Search (Relate Vector + 1-hop Graph) */}
-          <div className="relative flex items-center min-w-[140px] w-[180px] md:w-[240px] lg:w-[290px]">
+          <div className="relative flex items-center min-w-[92px] w-[110px] lg:w-[130px] xl:w-[210px]">
             <Search
-              className="w-3.5 h-3.5 text-[#64748B] absolute left-3 pointer-events-none"
+              className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 pointer-events-none"
               aria-hidden="true"
             />
             <input
@@ -677,7 +993,7 @@ export function App() {
               role="searchbox"
               autoComplete="off"
               aria-label="Hybrid Context Search across clauses"
-              placeholder="Search by meaning (e.g. breach)…"
+              placeholder="Search clauses…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-8 pr-7 py-1.5 text-[13px] rounded-md border border-[#CBD5E1] bg-[#F6F8FA] text-[#0F172A] placeholder:text-[#64748B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 focus-visible:bg-white focus-visible:border-[#1D4ED8]"
@@ -693,9 +1009,60 @@ export function App() {
               </button>
             )}
           </div>
+
+          {/* Embedding Profile toggle (Deterministic 64d vs Local Neural MiniLM 384d) */}
+          <div
+            role="group"
+            aria-label="Embedding profile for clause vector index"
+            className="inline-flex items-center rounded-md border border-[#CBD5E1] bg-[#F6F8FA] p-0.5 shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setNeuralState({ loading: false, error: null });
+                setEmbeddingProfile("deterministic-64");
+              }}
+              aria-pressed={activeEngineState?.profile !== "neural-minilm-384"}
+              title="Instant deterministic 64-dim legal-concept embeddings (zero downloads)"
+              className={`px-2 py-1 text-[12px] font-medium rounded transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 ${
+                embeddingProfile === "deterministic-64"
+                  ? "bg-white text-[#0F172A] shadow-2xs"
+                  : "text-[#475569] hover:text-[#0F172A]"
+              }`}
+            >
+              64d
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setNeuralState((prev) => ({ ...prev, error: null }));
+                setEmbeddingProfile("neural-minilm-384");
+              }}
+              aria-pressed={activeEngineState?.profile === "neural-minilm-384"}
+              aria-busy={neuralState.loading}
+              aria-label="Local Neural 384-dim Embedding Profile"
+              title="Local neural 384-dim MiniLM embeddings via in-browser ONNX (~23 MB cached)"
+              className={`inline-flex items-center gap-1 px-2 py-1 text-[12px] font-medium rounded transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 ${
+                embeddingProfile === "neural-minilm-384"
+                  ? "bg-[#1D4ED8] text-white shadow-2xs"
+                  : "text-[#475569] hover:text-[#0F172A]"
+              }`}
+            >
+              <Cpu className="w-3 h-3" aria-hidden="true" />
+              {neuralState.loading ? (
+                <span>
+                  MiniLM <span className="hidden xl:inline">{neuralState.progress ?? "…"}%</span>
+                </span>
+              ) : (
+                <span>
+                  384d<span className="hidden xl:inline"> Neural</span>
+                </span>
+              )}
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-4 shrink-0" aria-live="polite">
+        <div className="flex items-center gap-2.5 shrink-0" aria-live="polite">
           {simulation ? (
             <div className="flex items-center gap-2 text-[13px]">
               <span className="font-semibold text-[#15803D]">
@@ -706,7 +1073,7 @@ export function App() {
                   +{simulation.newTraps.length} new
                 </span>
               )}
-              <span className="text-[#475569]">{simulation.elapsedMs}ms</span>
+              <span className="hidden xl:inline text-[#475569]">{simulation.elapsedMs}ms</span>
               <button
                 type="button"
                 onClick={() => setMutations([])}
@@ -725,8 +1092,25 @@ export function App() {
 
           <button
             type="button"
+            onClick={() => setAiSettingsOpen(true)}
+            aria-label="Configure optional AI Advisory settings"
+            title="Optional AI Advisory (Local Ollama or BYOK)"
+            className="inline-flex items-center gap-1.5 text-[13px] font-medium px-2.5 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#1D4ED8]" aria-hidden="true" />
+            <span>AI</span>
+            {isAiAdvisoryReady(aiSettings) && (
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-[#15803D]"
+                aria-hidden="true"
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={copyRedlineMemo}
-            className="inline-flex items-center gap-1.5 text-[13px] font-semibold px-3.5 py-1.5 rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 focus-visible:ring-offset-1 smooth-interactive cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-[13px] font-semibold px-3 py-1.5 rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 focus-visible:ring-offset-1 smooth-interactive cursor-pointer shrink-0 whitespace-nowrap"
           >
             {copiedMemo ? (
               <>
@@ -736,12 +1120,49 @@ export function App() {
             ) : (
               <>
                 <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                Export redline memo
+                <span>
+                  Export<span className="hidden xl:inline"> redline</span> memo
+                </span>
               </>
             )}
           </button>
         </div>
       </header>
+
+      {neuralState.loading && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="px-5 py-2 bg-[#EFF6FF] border-b border-[#BFDBFE] text-[13px] text-[#1E40AF] flex items-center justify-between"
+        >
+          <span>
+            Preparing 384-dim neural Embedding Profile and indexing clauses…
+            {typeof neuralState.progress === "number" && (
+              <span aria-hidden="true"> ({neuralState.progress}%)</span>
+            )}
+          </span>
+        </div>
+      )}
+
+      {neuralState.error && (
+        <div
+          role="alert"
+          aria-live="polite"
+          className="px-5 py-2.5 bg-[#FFFBEB] border-b border-[#FDE68A] text-[13px] text-[#B45309] flex items-center justify-between gap-3"
+        >
+          <span>
+            Local neural embeddings unavailable ({neuralState.error}). Continuing with Deterministic 64-dim index.
+          </span>
+          <button
+            type="button"
+            onClick={() => setNeuralState({ loading: false, error: null })}
+            aria-label="Dismiss neural embedder notice"
+            className="p-1 rounded text-[#92400E] hover:text-[#0F172A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B45309]/40 cursor-pointer"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {uploadError && (
         <div
@@ -1351,16 +1772,190 @@ export function App() {
                 </p>
               </div>
             )}
+
+            {!searchResult && activeTrap && currentAdvisoryKey && (
+              <div className="pt-4 border-t border-[#DCE3EC] space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-[13px] font-semibold text-[#0F172A] flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-[#1D4ED8]" aria-hidden="true" />
+                    AI Advisory (Optional)
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => setAiSettingsOpen(true)}
+                    className="text-[12px] font-medium text-[#1D4ED8] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 rounded cursor-pointer"
+                  >
+                    {isAiAdvisoryReady(aiSettings) ? "Settings" : "Configure"}
+                  </button>
+                </div>
+
+                {!isAiAdvisoryReady(aiSettings) ? (
+                  <div className="rounded-lg border border-[#DCE3EC] bg-[#F6F8FA] p-3 space-y-2">
+                    <p className="text-[12px] text-[#475569] leading-relaxed">
+                      Draft plain-English impact and redline wording using Local
+                      Ollama or your own API key. Traps remain 100% deterministic.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setAiSettingsOpen(true)}
+                      className="w-full text-[13px] font-medium px-3 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 cursor-pointer"
+                    >
+                      Configure Local Ollama or BYOK
+                    </button>
+                  </div>
+                ) : (
+                  (() => {
+                    const advisory = advisoryCache[currentAdvisoryKey];
+                    const isGenerating = advisoryLoadingKey === currentAdvisoryKey;
+                    const groundedIds = getGroundedClauseIds(
+                      activeTrap,
+                      displayedBundle
+                    );
+                    const isLocal = isLocalProviderUrl(aiSettings.baseUrl);
+                    const host = getProviderHostname(aiSettings.baseUrl) ?? "provider";
+
+                    return (
+                      <div className="space-y-2.5">
+                        <div className="text-[12px] text-[#475569]">
+                          {isLocal ? (
+                            <span>
+                              Local ({host}) · {aiSettings.model}
+                            </span>
+                          ) : (
+                            <span className="text-[#92400E]">
+                              External (HTTPS) · {host} · {groundedIds.length} clause
+                              {groundedIds.length === 1 ? "" : "s"} only
+                            </span>
+                          )}
+                        </div>
+
+                        {isGenerating ? (
+                          <div className="flex items-center gap-2">
+                            <div className="flex-1 text-[13px] text-[#1D4ED8] font-medium">
+                              Generating grounded advisory…
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => advisoryAbortRef.current?.abort()}
+                              className="text-[12px] font-medium px-2.5 py-1 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F6F8FA] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void handleGenerateAdvisory()}
+                            className="w-full inline-flex items-center justify-center gap-1.5 text-[13px] font-semibold px-3 py-1.5 rounded-md border border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8] hover:bg-[#DBEAFE] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                            {advisory ? "Regenerate AI Advisory" : "Generate AI Advisory"}
+                          </button>
+                        )}
+
+                        {advisoryError && (
+                          <div
+                            role="alert"
+                            className="rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[12px] text-[#DC2626]"
+                          >
+                            {advisoryError}
+                          </div>
+                        )}
+
+                        {advisory && (
+                          <div className="rounded-lg border border-[#BFDBFE] bg-[#F8FAFC] p-3 space-y-2.5 text-[13px]">
+                            <div className="text-[11px] font-medium text-[#475569]">
+                              AI Advisory · Grounded in{" "}
+                              <span className="font-mono-code text-[#0F172A]">
+                                {advisory.groundedClauseIds.join(", ") || activeTrap.id}
+                              </span>{" "}
+                              · Not legal advice
+                            </div>
+
+                            <div>
+                              <div className="text-[12px] font-semibold text-[#0F172A]">
+                                Plain-English risk
+                              </div>
+                              <p className="mt-0.5 text-[13px] text-[#334155] leading-relaxed">
+                                {advisory.plainEnglishRisk}
+                              </p>
+                            </div>
+
+                            <div>
+                              <div className="text-[12px] font-semibold text-[#0F172A]">
+                                Negotiation talking point
+                              </div>
+                              <p className="mt-0.5 text-[13px] text-[#334155] leading-relaxed">
+                                {advisory.negotiationTalkingPoint}
+                              </p>
+                            </div>
+
+                            <div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[12px] font-semibold text-[#0F172A]">
+                                  Suggested redline wording
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const keySnapshot = currentAdvisoryKey;
+                                    void copyText(advisory.suggestedRedline).then(() => {
+                                      setCopiedRedlineKey(keySnapshot);
+                                      if (redlineCopyTimerRef.current !== null) {
+                                        window.clearTimeout(redlineCopyTimerRef.current);
+                                      }
+                                      redlineCopyTimerRef.current = window.setTimeout(() => {
+                                        redlineCopyTimerRef.current = null;
+                                        setCopiedRedlineKey((curr) =>
+                                          curr === keySnapshot ? null : curr
+                                        );
+                                      }, 1800);
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[12px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                                >
+                                  {copiedRedlineKey === currentAdvisoryKey ? (
+                                    <>
+                                      <Check className="w-3 h-3" aria-hidden="true" />
+                                      Copied
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3 h-3" aria-hidden="true" />
+                                      Copy
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                              <p className="mt-1 rounded border border-[#DCE3EC] bg-white p-2 font-mono-code text-[12px] text-[#0F172A] whitespace-pre-line">
+                                {advisory.suggestedRedline}
+                              </p>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()
+                )}
+              </div>
+            )}
           </div>
         </aside>
       </div>
 
       {/* Bottom Relate Cypher Console */}
       <CypherDrawer
-        engine={activeEngine}
+        engine={activeEngineState?.engine ?? null}
         activeQuery={searchResult?.cypherQuery || activeTrap?.cypherQuery || ""}
         open={cypherOpen}
         onToggle={() => setCypherOpen((v) => !v)}
+      />
+
+      <AiSettingsModal
+        open={aiSettingsOpen}
+        settings={aiSettings}
+        onSave={handleSaveAiSettings}
+        onClose={() => setAiSettingsOpen(false)}
       />
     </div>
   );

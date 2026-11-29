@@ -107,15 +107,26 @@ describe("Regression Guards", () => {
 
   it("enforces src/core/ import boundary (no React/DOM imports, Node builtins isolated to relateNode.ts)", () => {
     const coreDir = path.resolve("src/core");
-    const coreFiles = fs.readdirSync(coreDir).filter((f) => f.endsWith(".ts"));
+    const collectTs = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          out.push(...collectTs(full));
+        } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+          out.push(path.relative(coreDir, full).replace(/\\/g, "/"));
+        }
+      }
+      return out;
+    };
 
-    for (const file of coreFiles) {
-      const src = fs.readFileSync(path.join(coreDir, file), "utf8");
-      expect(src, `${file} must not import React or React Flow`).not.toMatch(
+    for (const relPath of collectTs(coreDir)) {
+      const src = fs.readFileSync(path.join(coreDir, relPath), "utf8");
+      expect(src, `${relPath} must not import React or React Flow`).not.toMatch(
         /from\s+["'](?:react|react-dom|@xyflow\/react)["']/
       );
-      if (file !== "relateNode.ts") {
-        expect(src, `${file} must not import node:* builtins`).not.toMatch(
+      if (relPath !== "relateNode.ts") {
+        expect(src, `${relPath} must not import node:* builtins`).not.toMatch(
           /from\s+["']node:/
         );
       }
