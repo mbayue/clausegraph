@@ -7,6 +7,7 @@ import {
   isProviderConfigured,
   parseAdvisoryResponse,
   resolveChatCompletionsEndpoint,
+  resolveProviderEndpoint,
   validateProviderUrl,
 } from "../src/core/ai/advisory.ts";
 import { DEMO_BUNDLES } from "../src/core/demoBundles.ts";
@@ -61,6 +62,16 @@ describe("Grounded Trap Advisory (Local Ollama + Opt-in BYOK)", () => {
         "gemini"
       )
     ).toBe("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+
+    expect(resolveProviderEndpoint("https://api.anthropic.com", "anthropic")).toBe(
+      "https://api.anthropic.com/v1/messages"
+    );
+    expect(resolveProviderEndpoint("https://api.anthropic.com/v1", "anthropic")).toBe(
+      "https://api.anthropic.com/v1/messages"
+    );
+    expect(
+      resolveProviderEndpoint("https://api.anthropic.com/v1/messages", "anthropic")
+    ).toBe("https://api.anthropic.com/v1/messages");
   });
 
   it("includes ONLY involved clauses, DefinedTerms, and Amendments without leaking unrelated bundle text", () => {
@@ -280,5 +291,111 @@ describe("Grounded Trap Advisory (Local Ollama + Opt-in BYOK)", () => {
         { fetchImpl: networkErrFetch }
       )
     ).rejects.toThrow(/OLLAMA_ORIGINS/);
+
+    // 5. External network error -> browser CORS / Base URL hint (includes Anthropic)
+    await expect(
+      generateTrapAdvisory(
+        trap,
+        bundle,
+        {
+          kind: "custom",
+          baseUrl: "https://custom.example.com/v1",
+          model: "test-model",
+          apiKey: "sk-test",
+        },
+        { fetchImpl: networkErrFetch }
+      )
+    ).rejects.toThrow(/Anthropic Claude.*blocked by CORS|blocked by CORS.*Anthropic Claude/);
+
+    // Non-Ollama localhost network error must NOT assume Ollama specifically
+    await expect(
+      generateTrapAdvisory(
+        trap,
+        bundle,
+        {
+          kind: "anthropic",
+          baseUrl: "http://localhost:8080/v1",
+          model: "claude-sonnet-4-5",
+        },
+        { fetchImpl: networkErrFetch }
+      )
+    ).rejects.toThrow(/Verify the local server is running/);
+
+    // 6. Native Anthropic Claude Messages API headers, body, and content parsing
+    const anthropicFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      expect(String(url)).toBe("https://api.anthropic.com/v1/messages");
+      const headers = init?.headers as Record<string, string>;
+      expect(headers.Authorization).toBeUndefined();
+      expect(headers["x-api-key"]).toBe("sk-ant-test");
+      expect(headers["anthropic-version"]).toBe("2023-06-01");
+      expect(headers["anthropic-dangerous-direct-browser-access"]).toBe("true");
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body.model).toBe("claude-sonnet-4-5");
+      expect(body.max_tokens).toBe(1024);
+      expect(typeof body.system).toBe("string");
+      expect(Array.isArray(body.messages)).toBe(true);
+      expect(body.response_format).toBeUndefined();
+
+      return new Response(
+        JSON.stringify({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                plainEnglishRisk: "Claude risk assessment",
+                negotiationTalkingPoint: "Claude talking point",
+                suggestedRedline: "Claude redline",
+              }),
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const claudeResult = await generateTrapAdvisory(
+      trap,
+      bundle,
+      {
+        kind: "anthropic",
+        baseUrl: "https://api.anthropic.com/v1",
+        model: "claude-sonnet-4-5",
+        apiKey: "sk-ant-test",
+      },
+      { fetchImpl: anthropicFetch }
+    );
+    expect(claudeResult.plainEnglishRisk).toBe("Claude risk assessment");
+    expect(claudeResult.providerKind).toBe("anthropic");
+
+    // 7. Anthropic JSON error envelope (without API key on localhost proxy)
+    expect(
+      isProviderConfigured({
+        kind: "anthropic",
+        baseUrl: "http://localhost:8080/v1",
+        model: "claude-sonnet-4-5",
+      })
+    ).toBe(true);
+
+    const anthropicErrFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", message: "invalid x-api-key" },
+        }),
+        { status: 401 }
+      )) as typeof fetch;
+    await expect(
+      generateTrapAdvisory(
+        trap,
+        bundle,
+        {
+          kind: "anthropic",
+          baseUrl: "https://api.anthropic.com/v1",
+          model: "claude-sonnet-4-5",
+          apiKey: "sk-ant-bad",
+        },
+        { fetchImpl: anthropicErrFetch }
+      )
+    ).rejects.toThrow(/HTTP 401\): invalid x-api-key/);
   });
 });

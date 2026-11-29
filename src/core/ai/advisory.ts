@@ -1,6 +1,12 @@
 import type { ContractBundle, Trap } from "../types.ts";
 
-export type AdvisoryProviderKind = "ollama" | "openai" | "gemini" | "openrouter" | "custom";
+export type AdvisoryProviderKind =
+  | "ollama"
+  | "anthropic"
+  | "openai"
+  | "gemini"
+  | "openrouter"
+  | "custom";
 
 export interface AdvisoryProviderPreset {
   kind: AdvisoryProviderKind;
@@ -17,6 +23,13 @@ export const PROVIDER_PRESETS: Record<AdvisoryProviderKind, AdvisoryProviderPres
     defaultBaseUrl: "http://localhost:11434/v1",
     defaultModel: "llama3.2",
     requiresApiKey: false,
+  },
+  anthropic: {
+    kind: "anthropic",
+    label: "Anthropic Claude (BYOK)",
+    defaultBaseUrl: "https://api.anthropic.com/v1",
+    defaultModel: "claude-sonnet-4-5",
+    requiresApiKey: true,
   },
   openai: {
     kind: "openai",
@@ -338,6 +351,41 @@ export function resolveChatCompletionsEndpoint(
   return `${cleaned}/chat/completions`;
 }
 
+export function resolveProviderEndpoint(
+  baseUrl: string,
+  kind: AdvisoryProviderKind = "custom"
+): string {
+  if (kind === "anthropic") {
+    const parsed = parseHttpUrlNoCredentials(baseUrl);
+    if (parsed && (parsed.pathname === "" || parsed.pathname === "/")) {
+      return `${parsed.origin}/v1/messages`;
+    }
+    const cleaned = baseUrl.trim().replace(/\/+$/, "");
+    if (cleaned.endsWith("/messages")) return cleaned;
+    return `${cleaned}/messages`;
+  }
+  return resolveChatCompletionsEndpoint(baseUrl, kind);
+}
+
+function extractAnthropicContent(payload: unknown): string {
+  if (!payload || typeof payload !== "object") return "";
+  const root = payload as Record<string, unknown>;
+  const blocks = Array.isArray(root.content) ? root.content : [];
+  return blocks
+    .map((block) => {
+      if (
+        block &&
+        typeof block === "object" &&
+        (block as { type?: unknown }).type === "text" &&
+        typeof (block as { text?: unknown }).text === "string"
+      ) {
+        return (block as { text: string }).text;
+      }
+      return "";
+    })
+    .join("");
+}
+
 function extractCompletionContent(payload: unknown): string {
   if (!payload || typeof payload !== "object") return "";
   const root = payload as Record<string, unknown>;
@@ -398,7 +446,8 @@ export async function generateTrapAdvisory(
     throw new Error(`API key is required for external provider ${host}.`);
   }
 
-  const endpoint = resolveChatCompletionsEndpoint(config.baseUrl, config.kind);
+  const isAnthropic = config.kind === "anthropic";
+  const endpoint = resolveProviderEndpoint(config.baseUrl, config.kind);
   const messages = buildGroundedAdvisoryMessages(trap, bundle);
   const groundedClauseIds = getGroundedClauseIds(trap, bundle);
   const fetchFn = options?.fetchImpl ?? fetch;
@@ -421,19 +470,31 @@ export async function generateTrapAdvisory(
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
-  if (config.apiKey?.trim()) {
+  if (isAnthropic) {
+    headers["anthropic-version"] = "2023-06-01";
+    headers["anthropic-dangerous-direct-browser-access"] = "true";
+    if (config.apiKey?.trim()) {
+      headers["x-api-key"] = config.apiKey.trim();
+    }
+  } else if (config.apiKey?.trim()) {
     headers.Authorization = `Bearer ${config.apiKey.trim()}`;
   }
 
   const callEndpoint = async (useResponseFormat: boolean): Promise<Response> => {
-    const body: Record<string, unknown> = {
-      model,
-      messages,
-      temperature: 0.2,
-    };
-    if (useResponseFormat) {
-      body.response_format = { type: "json_object" };
-    }
+    const body: Record<string, unknown> = isAnthropic
+      ? {
+          model,
+          max_tokens: 1024,
+          temperature: 0.2,
+          system: messages[0].content,
+          messages: [{ role: "user", content: messages[1].content }],
+        }
+      : {
+          model,
+          messages,
+          temperature: 0.2,
+          ...(useResponseFormat ? { response_format: { type: "json_object" } } : {}),
+        };
     return fetchFn(endpoint, {
       method: "POST",
       headers,
@@ -445,10 +506,10 @@ export async function generateTrapAdvisory(
   try {
     let payload: unknown;
     try {
-      let response = await callEndpoint(true);
+      let response = await callEndpoint(!isAnthropic);
 
       // Some OpenAI-compatible or Ollama builds reject response_format; retry once without it on 400/422.
-      if (response.status === 400 || response.status === 422) {
+      if (!isAnthropic && (response.status === 400 || response.status === 422)) {
         const firstRaw = await response.text().catch(() => "");
         if (
           !firstRaw ||
@@ -491,15 +552,19 @@ export async function generateTrapAdvisory(
       }
       if (local) {
         throw new Error(
-          `Could not reach local provider at ${host}. Verify Ollama is running with CORS enabled (e.g. OLLAMA_ORIGINS=* ollama serve).`
+          config.kind === "ollama"
+            ? `Could not reach local Ollama at ${host}. Verify Ollama is running with CORS enabled (e.g. OLLAMA_ORIGINS=* ollama serve).`
+            : `Could not reach local provider at ${host}. Verify the local server is running and allows browser requests.`
         );
       }
       throw new Error(
-        `Network error reaching ${host}: ${err instanceof Error ? err.message : String(err)}`
+        `Could not reach ${host} from the browser (likely blocked by CORS or wrong Base URL). Use a browser-CORS-enabled endpoint such as Anthropic Claude, OpenRouter, Gemini, OpenAI, or Local Ollama.`
       );
     }
 
-    const content = extractCompletionContent(payload);
+    const content = isAnthropic
+      ? extractAnthropicContent(payload)
+      : extractCompletionContent(payload);
     return parseAdvisoryResponse(content, {
       trapId: trap.id,
       model,
