@@ -33,6 +33,7 @@ import {
 import { extractWordText } from "../core/docxExtract.ts";
 import { EMBEDDING_DIM, EMBEDDING_PROFILES } from "../core/embedder.ts";
 import { embedQueryNeural, embedTextsNeural } from "../core/neuralEmbedder.ts";
+import { loadNeuralVectors, saveNeuralVectors } from "./neuralVectorStore.ts";
 import { parseContractBundle, type RawDocumentInput } from "../core/parser.ts";
 import { extractPdfText } from "../core/pdfExtract.ts";
 import { initRelateBrowser, type RelateEngine } from "../core/relateEngine.ts";
@@ -167,8 +168,28 @@ export function App() {
   );
   const [searchError, setSearchError] = useState<string | null>(null);
 
-  const [embeddingProfile, setEmbeddingProfile] =
-    useState<EmbeddingProfileId>("deterministic-64");
+  const [embeddingProfile, setEmbeddingProfile] = useState<EmbeddingProfileId>(
+    () => {
+      try {
+        return localStorage.getItem("clausegraph.embeddingProfile") ===
+          "neural-minilm-384"
+          ? "neural-minilm-384"
+          : "deterministic-64";
+      } catch {
+        return "deterministic-64";
+      }
+    },
+  );
+  // Persist only user-initiated choices; the offline/failure fallback to 64d
+  // stays in-memory so a transient error doesn't drop the 384d preference.
+  const chooseEmbeddingProfile = (id: EmbeddingProfileId) => {
+    setEmbeddingProfile(id);
+    try {
+      localStorage.setItem("clausegraph.embeddingProfile", id);
+    } catch {
+      /* storage unavailable */
+    }
+  };
   const [neuralState, setNeuralState] = useState<{
     loading: boolean;
     progress?: number;
@@ -270,28 +291,45 @@ export function App() {
 
     const controller = new AbortController();
     setNeuralState({ loading: true, progress: undefined, error: null });
-    embedTextsNeural(
-      missing.map((c) => `${c.title} ${c.body}`),
-      {
-        signal: controller.signal,
-        onProgress: (info) => {
-          if (controller.signal.aborted) return;
-          if (typeof info.progress === "number") {
-            const pct = Math.round(info.progress);
-            setNeuralState((prev) =>
-              prev.progress === pct
-                ? prev
-                : { ...prev, loading: true, progress: pct }
-            );
+    const keyOf = (c: { title: string; body: string }) =>
+      `${c.title}\u0000${c.body}`;
+    loadNeuralVectors(missing.map(keyOf))
+      .then((persisted) => {
+        if (controller.signal.aborted) return null;
+        persisted.forEach((vec, key) => cache.set(key, vec));
+        const still = missing.filter((c) => !cache.has(keyOf(c)));
+        if (still.length === 0) {
+          setNeuralState({ loading: false, error: null });
+          setNeuralCacheTick((n) => n + 1);
+          return null;
+        }
+        return embedTextsNeural(
+          still.map((c) => `${c.title} ${c.body}`),
+          {
+            signal: controller.signal,
+            onProgress: (info) => {
+              if (controller.signal.aborted) return;
+              if (typeof info.progress === "number") {
+                const pct = Math.round(info.progress);
+                setNeuralState((prev) =>
+                  prev.progress === pct
+                    ? prev
+                    : { ...prev, loading: true, progress: pct }
+                );
+              }
+            },
           }
-        },
-      }
-    )
-      .then((vectors) => {
-        if (controller.signal.aborted) return;
-        missing.forEach((clause, idx) => {
-          cache.set(`${clause.title}\u0000${clause.body}`, vectors[idx]);
+        ).then((vectors) => ({ still, vectors }));
+      })
+      .then((res) => {
+        if (!res || controller.signal.aborted) return;
+        const { still, vectors } = res;
+        still.forEach((clause, idx) => {
+          cache.set(keyOf(clause), vectors[idx]);
         });
+        void saveNeuralVectors(
+          still.map((clause, idx) => [keyOf(clause), vectors[idx]])
+        );
         setNeuralState({ loading: false, error: null });
         setNeuralCacheTick((n) => n + 1);
       })
@@ -992,13 +1030,13 @@ export function App() {
         type="button"
         onClick={() => {
           setNeuralState({ loading: false, error: null });
-          setEmbeddingProfile("deterministic-64");
+          chooseEmbeddingProfile("deterministic-64");
         }}
         aria-pressed={activeEngineState?.profile !== "neural-minilm-384"}
         title="Instant deterministic 64-dim legal-concept embeddings (zero downloads)"
         className={`px-2 py-1 text-[13px] font-medium rounded transition-[color,background-color] duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 ${
           embeddingProfile === "deterministic-64"
-            ? "bg-[#EFF3F8] xl:bg-white text-[#0F172A] shadow-2xs"
+            ? "bg-[#1D4ED8] text-white shadow-2xs"
             : "text-[#475569] hover:text-[#0F172A]"
         }`}
       >
@@ -1008,7 +1046,7 @@ export function App() {
         type="button"
         onClick={() => {
           setNeuralState((prev) => ({ ...prev, error: null }));
-          setEmbeddingProfile("neural-minilm-384");
+          chooseEmbeddingProfile("neural-minilm-384");
         }}
         aria-pressed={activeEngineState?.profile === "neural-minilm-384"}
         aria-busy={neuralState.loading}
