@@ -1,0 +1,86 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@layer base {
+  :root {
+    --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    --surface-page: #F6F8FA;
+    --surface-card: #FFFFFF;
+    --surface-subtle: #EFF3F8;
+    --border-hairline: #DCE3EC;
+    --ink-primary: #0F172A;
+    --ink-muted: #475569;
+    --accent-cobalt: #1D4ED8;
+    --status-critical: #DC2626;
+    --status-high: #B45309;
+    --status-resolved: #15803D;
+    --ease-out-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--surface-page);
+    color: var(--ink-primary);
+    font-variant-numeric: tabular-nums;
+    margin: 0;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  button,
+  select,
+  input,
+  textarea {
+    touch-action: manipulation;
+  }
+
+  @media (pointer: fine) {
+    html {
+      overscroll-behavior: none;
+    }
+  }
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+.smooth-interactive {
+  transition-property: color, background-color, border-color, opacity, box-shadow;
+  transition-duration: 180ms;
+  transition-timing-function: var(--ease-out-smooth);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .smooth-interactive,
+  .react-flow__edge-path {
+    transition-duration: 0.01ms !important;
+    animation: none !important;
+  }
+}
+
+.react-flow__attribution {
+  display: none;
+}
+
+.react-flow__controls {
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.react-flow__controls-button {
+  background: var(--surface-card);
+  border-bottom: 1px solid var(--border-hairline);
+  color: var(--ink-primary);
+}
+
+.react-flow__controls-button:hover {
+  background: var(--surface-subtle);
+}
