@@ -12,6 +12,7 @@
   <a href="https://clausegraph.bayue.my.id">Live Workbench</a> •
   <a href="#features">Features</a> •
   <a href="#the-5-trap-relate-suite">5-Trap Suite</a> •
+  <a href="#how-it-uses-relate">How It Uses Relate</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#quick-start">Quick Start</a> •
   <a href="#cli--relate-serve-mcp">CLI &amp; MCP</a> •
@@ -48,6 +49,14 @@ ClauseGraph parses multi-document contract sets (MSA, SOW, DPA, Order Addenda, o
 | **Dangling Citation** | `HIGH` | Structural Cypher matching `(:Clause)-[:CITES_MISSING]->(:MissingSection)`, catching missing sections statically and during live What-If strikes |
 | **Silent Semantic Contradiction** | `MEDIUM` | Hybrid HNSW vector query `CALL db.index.vector.queryNodes('clause_vec', 4, [...])` across documents, filtered by missing `AMENDS`/`CITES` edges and differing `cap_amount`/`notice_days`/`governing_law` or opposing obligation polarity |
 | **Undefined Term Risk** | `MEDIUM` | Structural Cypher matching `(:Clause)-[:USES_TERM]->(t:DefinedTerm) WHERE NOT (:Clause)-[:DEFINES]->(t)` |
+
+---
+
+## How it uses Relate
+
+- **Relate mode:** **In memory** — `@relate/relate-wasm` runs locally in both the browser workbench and Node.js CLI via [`src/core/relateEngine.ts`](./src/core/relateEngine.ts) (with Node WASM boot isolated in [`src/core/relateNode.ts`](./src/core/relateNode.ts)).
+- **Why this mode:** Confidential contracts should never leave a user's machine. Running Relate in memory enables zero-backend browser and terminal execution, powers multi-hop Cypher trap queries and HNSW `clause_vec` vector search locally, and lets What-If simulations spin up isolated ephemeral `new RelateDb()` clones ([ADR-0001](./docs/adr/0001-relate-wasm-ephemeral-clones-for-what-if.md)) that free cleanly afterward.
+- **Persistence & export:** Uploaded Contract Bundles and `384d` neural vectors persist across browser reloads in IndexedDB ([`src/web/bundleStore.ts`](./src/web/bundleStore.ts) and [`src/web/neuralVectorStore.ts`](./src/web/neuralVectorStore.ts)), and one click (or `npm run cli -- export`) generates a standalone `seed.cypher` script ([`src/core/seeder.ts`](./src/core/seeder.ts)) to populate a persistent `.rl` database for `relate serve` MCP workflows.
 
 ---
 
