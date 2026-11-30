@@ -35,7 +35,7 @@ ClauseGraph parses multi-document contract sets (MSA, SOW, DPA, Order Addenda, o
 - **Portable CLI & `relate serve` MCP Export:** Analyze contracts offline from the terminal, run ad-hoc Cypher queries, or export `bundle.json` + `seed.cypher` for `relate serve` MCP workflows.
 
 > [!TIP]
-> Want to try it immediately without preparing files? Open [**clausegraph.bayue.my.id**](https://clausegraph.bayue.my.id) and download one of the built-in Word (`.docx` / `.zip`) sample packs directly from the start screen or **Samples** modal.
+> Want to try it immediately without preparing files? Open [**clausegraph.bayue.my.id**](https://clausegraph.bayue.my.id) and click **Load in workbench** on either built-in Word sample pack (fetches and parses the real `.docx` `.zip` in-browser), or click **Download .zip** to test drag-and-drop from scratch.
 
 ---
 
@@ -121,11 +121,28 @@ See [docs/mcp-setup.md](./docs/mcp-setup.md) for loading exported `seed.cypher` 
 
 ## Optional AI Layer (Off by Default)
 
+Core trap detection, graph visualization, What-If simulation, Hybrid Context Search (`64d`), and Cypher queries require **no API key** and run 100% locally. Two optional AI capabilities are off by default:
+
 - **384d Neural Embeddings:** Toggle `64d` / `384d neural` in the workbench top bar to run local MiniLM (`Xenova/all-MiniLM-L6-v2` via `@huggingface/transformers`, ~23 MB browser-cached). Your selected profile persists in `localStorage` and computed clause vectors cache in IndexedDB keyed by SHA-256 hash.
-- **Grounded Trap Advisory:** Connect **Local Ollama**, an **OpenAI-compatible** endpoint, or **Anthropic Claude** to generate plain-English briefs and redline copy.
+- **Grounded Trap Advisory (Local Ollama or BYOK):** Generates plain-English risk summaries, negotiation talking points, and suggested redline copy grounded strictly in a graph-proven Trap.
+
+### Providers, Default Models & Where to Enter an API Key
+
+1. Open a Contract Bundle and select any Trap in the **Trap inbox**.
+2. In the right-hand **Clause inspector**, switch to the **AI advisory** tab and click **Configure AI provider** (or **Configure** / **Settings**).
+3. Choose a provider, confirm or override the model/base URL, paste your API key (optional for localhost endpoints; required for external HTTPS endpoints), click **Save & enable**, and click **Generate AI advisory**.
+
+| Provider Preset | Default Model | Default Endpoint | API Key |
+| :--- | :--- | :--- | :---: |
+| **Local Ollama (Private)** | `llama3.2` | `http://localhost:11434/v1` | Optional (`localhost`) / Required (`https://`) |
+| **Anthropic Claude (BYOK)** | `claude-sonnet-4-5` | `https://api.anthropic.com/v1` | Required (`https://`) |
+| **OpenAI (BYOK)** | `gpt-4o-mini` | `https://api.openai.com/v1` | Required (`https://`) |
+| **Google Gemini (BYOK)** | `gemini-2.5-flash` | `https://generativelanguage.googleapis.com/v1beta/openai` | Required (`https://`) |
+| **OpenRouter (BYOK)** | `openai/gpt-4o-mini` | `https://openrouter.ai/api/v1` | Required (`https://`) |
+| **Custom endpoint** *(OpenAI-compatible)* | *(user-defined)* | `http://localhost:8080/v1` (or any `https://` URL) | Optional (`localhost`) / Required (`https://`) |
 
 > [!IMPORTANT]
-> API keys default to `sessionStorage` (cleared when the tab closes) and are persisted to `localStorage` only if you explicitly enable *"Remember API key in local storage on this device"*; keys are never written to IndexedDB or URLs. When requesting an AI Advisory, only the specific clauses, `DefinedTerm`s, and `Amendment`s cited by that Trap are sent—never unrelated sections of your bundle. See [ADR-0003](./docs/adr/0003-optional-grounded-ai-layer.md).
+> API keys default to `sessionStorage` (cleared when the tab closes) and are persisted to `localStorage` only if you explicitly enable *"Remember API key in local storage on this device"*; keys are never written to IndexedDB or URLs. When requesting a Trap Advisory, only the specific Clauses, `DefinedTerm`s, and `Amendment`s cited by that Trap are sent—never unrelated Clauses in your Contract Bundle. See [ADR-0003](./docs/adr/0003-optional-grounded-ai-layer.md).
 
 ---
 

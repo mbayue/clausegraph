@@ -1,10 +1,15 @@
 import { useEffect, useRef } from "react";
 import { X } from "lucide-react";
+import type { SampleDocxPack } from "../samplePacks.ts";
 import { SamplePacksList } from "./SamplePacksList.tsx";
 
 interface SamplePacksModalProps {
   open: boolean;
   fallbackFocusTarget?: () => HTMLElement | null;
+  onLoadPack?: (pack: SampleDocxPack) => void;
+  loadingPackId?: string | null;
+  disabled?: boolean;
+  error?: string | null;
   onClose: () => void;
 }
 
@@ -22,6 +27,10 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 export function SamplePacksModal({
   open,
   fallbackFocusTarget,
+  onLoadPack,
+  loadingPackId = null,
+  disabled = false,
+  error = null,
   onClose,
 }: SamplePacksModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -110,24 +119,39 @@ export function SamplePacksModal({
               id="sample-packs-title"
               className="text-[16px] font-semibold tracking-[-0.02em] text-[#0F172A] text-balance"
             >
-              Download sample Word contracts
+              Sample Word contract bundles
             </h2>
             <p className="mt-1 text-[14px] text-[#475569] leading-relaxed max-w-[60ch]">
-              Download individual .docx files or a .zip bundle below, then drop
-              the .zip or files directly onto the ClauseGraph workspace.
+              Load a sample bundle straight into the workbench with one click, or
+              download individual .docx files or a .zip archive to test
+              drag-and-drop.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close sample downloads"
+            aria-label="Close sample bundles"
             className="p-1.5 rounded-md text-[#475569] hover:text-[#0F172A] hover:bg-[#F6F8FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
 
-        <SamplePacksList />
+        {error && (
+          <div
+            role="alert"
+            aria-live="polite"
+            className="mb-4 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-[13px] text-[#B91C1C]"
+          >
+            {error}
+          </div>
+        )}
+
+        <SamplePacksList
+          onLoadPack={onLoadPack}
+          loadingPackId={loadingPackId}
+          disabled={disabled}
+        />
       </div>
     </div>
   );

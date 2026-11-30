@@ -82,6 +82,7 @@ import {
 import { SamplePacksList } from "./components/SamplePacksList.tsx";
 import { SamplePacksModal } from "./components/SamplePacksModal.tsx";
 import { buildFlowGraph } from "./graphLayout.ts";
+import type { SampleDocxPack } from "./samplePacks.ts";
 
 const NODE_TYPES: NodeTypes = {
   clauseNode: ClauseFlowNode,
@@ -160,6 +161,9 @@ export function App() {
   const [cypherOpen, setCypherOpen] = useState(false);
   const [copiedMemo, setCopiedMemo] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
+  const uploadInFlightRef = useRef(false);
+  const sampleLoadAbortRef = useRef<AbortController | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -374,7 +378,7 @@ export function App() {
       clauses: baseBundle.clauses.map((c) => ({
         ...c,
         embedding:
-          c.embedding &&
+          Array.isArray(c.embedding) &&
           c.embedding.length === EMBEDDING_DIM &&
           c.embedding.every((v) => typeof v === "number" && Number.isFinite(v))
             ? c.embedding
@@ -701,7 +705,8 @@ export function App() {
   };
 
   const handleUploadFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    if (!files || files.length === 0 || uploadInFlightRef.current) return;
+    uploadInFlightRef.current = true;
     setUploading(true);
     setUploadError(null);
     try {
@@ -773,12 +778,62 @@ export function App() {
       };
       registerCustomBundle(customBundle);
     } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to parse uploaded file";
       setUploadError(
-        err instanceof Error ? err.message : "Failed to parse uploaded file."
+        `${msg.replace(/\.+$/, "")}. Check your .docx, .zip, .pdf, .md, .txt, or .json input and retry.`
       );
     } finally {
+      uploadInFlightRef.current = false;
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const handleLoadSamplePack = async (pack: SampleDocxPack) => {
+    if (uploadInFlightRef.current) return;
+    uploadInFlightRef.current = true;
+    const controller = new AbortController();
+    sampleLoadAbortRef.current = controller;
+    setLoadingSampleId(pack.id);
+    setUploadError(null);
+    try {
+      const res = await fetch(pack.zipHref, { signal: controller.signal });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (controller.signal.aborted) return;
+      const rawInputs = await extractZipDocuments(buf, pack.zipFilename);
+      if (controller.signal.aborted) return;
+      const parsed = parseContractBundle(rawInputs);
+      if (controller.signal.aborted) return;
+      const sampleBundle: ContractBundle = {
+        ...parsed,
+        id: `sample-${pack.id}`,
+        name: pack.name,
+      };
+      registerCustomBundle(sampleBundle);
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      const reason =
+        err instanceof Error && err.message.trim()
+          ? err.message.replace(/\.+$/, "")
+          : "unexpected error";
+      setUploadError(
+        `Could not load sample "${pack.name}" (${reason}). Download the .zip and drop it into the workbench instead.`
+      );
+    } finally {
+      if (sampleLoadAbortRef.current === controller) {
+        sampleLoadAbortRef.current = null;
+        uploadInFlightRef.current = false;
+        setLoadingSampleId(null);
+      }
     }
   };
 
@@ -832,6 +887,7 @@ export function App() {
 
   useEffect(() => {
     return () => {
+      sampleLoadAbortRef.current?.abort();
       if (memoCopyTimerRef.current !== null) {
         window.clearTimeout(memoCopyTimerRef.current);
       }
@@ -1079,9 +1135,12 @@ export function App() {
     <button
       ref={samplesButtonRef}
       type="button"
-      onClick={() => setSamplesModalOpen(true)}
-      aria-label="Download sample Word packs"
-      title="Download sample Word (.docx) packs"
+      onClick={() => {
+        setUploadError(null);
+        setSamplesModalOpen(true);
+      }}
+      aria-label="Load or download sample Word packs"
+      title="Load or download sample Word (.docx) packs"
       className="inline-flex items-center gap-1.5 text-[13px] font-medium px-2 sm:px-2.5 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40 smooth-interactive cursor-pointer shrink-0"
     >
       <FolderDown className="w-3.5 h-3.5 text-[#475569]" aria-hidden="true" />
@@ -1200,11 +1259,11 @@ export function App() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={uploading}
+                disabled={uploading || Boolean(loadingSampleId)}
                 aria-busy={uploading}
                 aria-label={uploading ? "Parsing documents" : "Upload contracts"}
                 title="Upload additional contract files"
-                className="inline-flex items-center gap-1.5 text-[13px] font-medium px-2.5 xl:px-3 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] smooth-interactive cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40"
+                className="inline-flex items-center gap-1.5 text-[13px] font-medium px-2.5 xl:px-3 py-1.5 rounded-md border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#EFF3F8] disabled:opacity-60 disabled:cursor-not-allowed smooth-interactive cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/40"
               >
                 <Upload className="w-3.5 h-3.5 text-[#475569]" aria-hidden="true" />
                 <span className="hidden sm:inline">
@@ -1383,16 +1442,13 @@ export function App() {
         </div>
       )}
 
-      {uploadError && (
+      {uploadError && !samplesModalOpen && (
         <div
           role="alert"
           aria-live="polite"
           className="px-5 py-2.5 bg-[#FEF2F2] border-b border-[#FECACA] text-[13px] text-[#B91C1C] flex items-center justify-between"
         >
-          <span>
-            {uploadError.replace(/\.+$/, "")}. Check your .docx, .pdf, .md,
-            .txt, or .json input and retry.
-          </span>
+          <span>{uploadError}</span>
           <button
             type="button"
             onClick={() => setUploadError(null)}
@@ -1567,16 +1623,16 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      disabled={uploading}
+                      disabled={uploading || Boolean(loadingSampleId)}
                       aria-busy={uploading}
-                      className="inline-flex items-center gap-2 text-[14px] font-semibold px-4 py-2.5 rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 focus-visible:ring-offset-2 smooth-interactive cursor-pointer"
+                      className="inline-flex items-center gap-2 text-[14px] font-semibold px-4 py-2.5 rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/50 focus-visible:ring-offset-2 smooth-interactive cursor-pointer"
                     >
                       <Upload className="w-4 h-4" aria-hidden="true" />
                       {uploading ? "Parsing documents…" : "Upload contracts"}
                     </button>
                     <span className="text-[13px] text-[#475569]">
-                      Or download a .docx / .zip sample below and drop it anywhere
-                      in this window.
+                      Or load a sample Word pack below in one click, or download
+                      its .zip to test drag-and-drop.
                     </span>
                   </div>
                 </div>
@@ -1585,7 +1641,11 @@ export function App() {
                   <h2 className="text-[16px] font-semibold text-[#0F172A]">
                     Sample Word packs to test from scratch
                   </h2>
-                  <SamplePacksList />
+                  <SamplePacksList
+                    onLoadPack={(pack) => void handleLoadSamplePack(pack)}
+                    loadingPackId={loadingSampleId}
+                    disabled={uploading}
+                  />
                 </div>
 
                 <div className="border-t border-[#DCE3EC] pt-5 space-y-2.5">
@@ -2412,7 +2472,15 @@ export function App() {
       <SamplePacksModal
         open={samplesModalOpen}
         fallbackFocusTarget={() => samplesButtonRef.current ?? fileInputRef.current}
-        onClose={() => setSamplesModalOpen(false)}
+        onLoadPack={(pack) => void handleLoadSamplePack(pack)}
+        loadingPackId={loadingSampleId}
+        disabled={uploading}
+        error={uploadError}
+        onClose={() => {
+          sampleLoadAbortRef.current?.abort();
+          setUploadError(null);
+          setSamplesModalOpen(false);
+        }}
       />
 
       <AiSettingsModal
